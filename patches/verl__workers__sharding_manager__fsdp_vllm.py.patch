@@ -1,0 +1,152 @@
+--- upstream/verl/workers/sharding_manager/fsdp_vllm.py
++++ ours/verl/workers/sharding_manager/fsdp_vllm.py
+@@ -45,6 +45,18 @@
+ 
+ from .base import BaseShardingManager
+ 
++# AMD/ROCm: vLLM only offers sleep/wake_up when
++# Platform.is_sleep_mode_available() is true, which this build hardcodes to
++# CUDA (vllm/platforms/interface.py:152). The engine is therefore created
++# WITHOUT enable_sleep_mode on ROCm, and calling sleep()/wake_up() on it
++# raises. Those calls are pure memory management, so skipping them is
++# semantically neutral -- the KV cache just stays resident. No-op on NVIDIA.
++try:
++    from vllm.platforms import current_platform as _vllm_current_platform
++    _SLEEP_MODE_OK = bool(_vllm_current_platform.is_sleep_mode_available())
++except Exception:
++    _SLEEP_MODE_OK = True
++
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
+@@ -107,11 +119,27 @@
+             self.gen_random_states = None
+ 
+         self.base_sync_done: bool = 'dummy' not in load_format
++        # Engine-awake latch. The multi-turn rollout loop enters this manager once per
++        # environment turn (up to env.max_steps times), and each __exit__ used to sleep the
++        # engine unconditionally -- so a rollout paid up to max_steps full weight gathers,
++        # weight syncs into vLLM and KV-cache rebuilds. Model weights do not change during a
++        # rollout, so all of that after the first turn is redundant. We now keep the engine
++        # awake across turns and sleep it explicitly before any phase that needs the memory.
++        self._engine_awake: bool = False
+         if is_version_ge(pkg='vllm', minver='0.7.3'):
+             VLLMHijack.hijack()
+ 
+     @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)
+     def __enter__(self):
++        # Fast path: engine already awake and weights unchanged since the last sync, so skip
++        # the gather + sync + wake entirely. Anything that mutates the actor weights sleeps
++        # the engine first (see sleep_engine callers), which clears this latch.
++        if self._engine_awake:
++            if self.device_mesh is not None:
++                self.torch_random_states = get_torch_device().get_rng_state()
++                get_torch_device().set_rng_state(self.gen_random_states)
++            return
++
+         def __collect_lora_params()->OrderedDict:
+             """
+             collect lora params or full params if base model is not ready in vllm
+@@ -189,7 +217,9 @@
+             log_gpu_memory_usage("After sync model weights in sharding manager", logger=logger)
+             del params
+         else:
+-            if "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
++            if not _SLEEP_MODE_OK:
++                pass  # engine never slept; nothing to wake
++            elif "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
+                 self.inference_engine.wake_up(tags=["weights"])
+             else:
+                 self.inference_engine.wake_up()
+@@ -202,11 +232,15 @@
+                 offload_fsdp_model_to_cpu(self.module)
+             get_torch_device().empty_cache()
+ 
+-            if "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
++            if _SLEEP_MODE_OK and "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
+                 self.inference_engine.wake_up(tags=["kv_cache"])
+ 
+         log_gpu_memory_usage("After del state_dict and empty_cache in sharding manager", logger=logger)
+ 
++        # Weights are now synced and the KV cache is resident: latch it so subsequent turns in the
++        # same rollout take the fast path above.
++        self._engine_awake = True
++
+         # important: need to manually set the random states of each tp to be identical.
+         if self.device_mesh is not None:
+             self.torch_random_states = get_torch_device().get_rng_state()
+@@ -214,7 +248,29 @@
+ 
+     @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)
+     def __exit__(self, exc_type, exc_value, traceback):
+-        # TODO(ZSL): check this
++        # Deliberately does NOT sleep the engine any more. The rollout loop re-enters this manager
++        # once per environment turn, and sleeping here forced a full weight gather + resync + KV
++        # rebuild on every turn. sleep_engine() is called explicitly by the phases that need the
++        # memory back (update_actor / compute_log_prob / compute_ref_log_prob / save_checkpoint).
++        self.module.train()
++
++        # restore random states
++        if self.device_mesh is not None:
++            self.gen_random_states = get_torch_device().get_rng_state()
++            get_torch_device().set_rng_state(self.torch_random_states)
++
++    @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)
++    def sleep_engine(self):
++        """Release the rollout engine's GPU memory. Idempotent.
++
++        Must be called before any phase that needs the KV-cache memory or that mutates the actor
++        weights; clearing _engine_awake forces the next __enter__ through the full resync path.
++        """
++        if not self._engine_awake:
++            return
++        if not _SLEEP_MODE_OK:
++            self._engine_awake = False
++            return
+         if vllm_version in (
+             "0.5.4",
+             "0.6.3",
+@@ -222,16 +278,9 @@
+             self.inference_engine.offload_model_weights()
+         else:
+             self.inference_engine.sleep(level=1)
+-
+-        self.module.train()
+-
+-        # add empty cache after each compute
++        self._engine_awake = False
+         get_torch_device().empty_cache()
+ 
+-        # restore random states
+-        if self.device_mesh is not None:
+-            self.gen_random_states = get_torch_device().get_rng_state()
+-            get_torch_device().set_rng_state(self.torch_random_states)
+ 
+     @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)
+     def preprocess_data(self, data: DataProto) -> DataProto:
+@@ -289,4 +338,25 @@
+         loaded_params = model.load_weights(((name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param) for name, param in updated_params.items()))
+ 
+         self.base_sync_done = True
++        self._n_loaded_last = len(loaded_params) if loaded_params else 0
+         logger.info(f"vLLM load weights, loaded_params: {len(loaded_params) if loaded_params else -1}")
++
++        # --- AMD/ROCm resync witness -------------------------------------
++        # MUST fingerprint the DESTINATION (`model` == self.model_runner.model,
++        # the vLLM engine), not self.module (the FSDP actor), which changes
++        # every optimizer step whether or not anything reached vLLM and would
++        # therefore report success for the very failure this guards against.
++        # Sleep mode is off on ROCm, so the _engine_awake latch is the only
++        # thing forcing a resync; if it stuck, vLLM would silently serve stale
++        # weights for the rest of the run.
++        try:
++            _w = next(iter(model.parameters())).detach().flatten()[:4096].clone().float()
++            _prev = getattr(self, "_fp_prev", None)
++            _n_changed = int((_w != _prev).sum()) if _prev is not None else -1
++            self._fp_prev = _w
++            print(f"[ShardingManager] weights resynced into vLLM "
++                  f"fp={float(_w.sum()):.9e} n_changed={_n_changed} "
++                  f"n_loaded={self._n_loaded_last}", flush=True)
++        except Exception as _e:  # instrumentation must never break training
++            print(f"[ShardingManager] resync witness unavailable: "
++                  f"{type(_e).__name__}: {_e}", flush=True)

@@ -1,0 +1,85 @@
+--- upstream/agent_system/environments/env_package/alfworld/envs.py
++++ ours/agent_system/environments/env_package/alfworld/envs.py
+@@ -61,6 +61,21 @@
+     def __init__(self, config, seed, base_env):
+         self.env = base_env.init_env(batch_size=1)  # Each worker holds only one sub-environment
+         self.env.seed(seed)
++
++    def reseed(self, seed):
++        """Restart this worker's game order from `seed`. TextWorld only seeds once at
++        construction and every reset() takes the NEXT game, so without this each
++        validation pass (and each validation step) plays different games."""
++        self.env.seed(seed)
++        return seed
++
++    def reseed_and_skip(self, seed, nb_games):
++        """Seed with a seed shared by all workers, then skip `nb_games` games, so worker
++        i plays game i of one common permutation: every game at most once per pass."""
++        self.env.seed(seed)
++        if nb_games:
++            self.env.skip(nb_games)
++        return nb_games
+     
+     def step(self, action):
+         """Execute a step in the environment"""
+@@ -101,9 +116,27 @@
+         # Create Ray remote actors instead of processes
+         env_worker = ray.remote(**resources_per_worker)(AlfworldWorker)
+         self.workers = []
++        self.worker_seeds = []
+         for i in range(self.num_processes):
+-            worker = env_worker.remote(config, seed + (i // self.group_n), base_env)
++            worker_seed = seed + (i // self.group_n)
++            worker = env_worker.remote(config, worker_seed, base_env)
+             self.workers.append(worker)
++            self.worker_seeds.append(worker_seed)
++
++        # v6-merged validation: extra worker blocks drawn from other evaluation splits, appended
++        # after the main block (e.g. 128 valid_seen + 128 valid_unseen in ONE env set so both
++        # splits are rolled out in a single validation pass). Each block has its own seed base.
++        self.env_dataset = [eval_dataset if not is_train else 'train'] * self.num_processes
++        for extra in (env_kwargs.get('extra_eval_datasets') or []):
++            ds = str(extra['dataset']); n_x = int(extra['n']); seed_x = int(extra.get('seed', seed + 1000))
++            base_env_x = get_environment(env_type)(config, train_eval=ds)
++            for j in range(n_x):
++                w_seed = seed_x + j
++                worker = env_worker.remote(config, w_seed, base_env_x)
++                self.workers.append(worker)
++                self.worker_seeds.append(w_seed)
++                self.env_dataset.append(ds)
++            self.num_processes += n_x
+ 
+         self.prev_admissible_commands = [None for _ in range(self.num_processes)]
+ 
+@@ -194,6 +227,31 @@
+         """
+         return self.prev_admissible_commands
+ 
++    def reseed(self, cover_all_games=False):
++        """Rewind validation games so the next reset() replays the same games.
++
++        cover_all_games=False: each worker goes back to its own construction seed
++        (same games every pass, but independent shuffles can repeat a game).
++        cover_all_games=True: all workers share the first worker's seed and worker i
++        skips i games, i.e. worker i plays the i-th game of one permutation. With
++        env_num == number of games this plays every game exactly once."""
++        if cover_all_games:
++            base = self.worker_seeds[0]
++            ray.get([w.reseed_and_skip.remote(base, i) for i, w in enumerate(self.workers)])
++        else:
++            ray.get([w.reseed.remote(s) for w, s in zip(self.workers, self.worker_seeds)])
++
++    def rewind_to(self, k: int):
++        """Make every worker's NEXT reset() play game k of its own construction-seed
++        permutation (k = number of games this worker has already played). Seeding
++        rebuilds TextWorld's shuffled iterator and skip(k) advances it, so this is
++        exactly the state the worker would be in after k resets: it lets a second
++        validation pass (scaffold-free) replay the games of the pass just finished,
++        and rewind_to(k+1) afterwards restores the list-advancing protocol."""
++        k = int(k)
++        ray.get([w.reseed_and_skip.remote(s, k) for w, s in zip(self.workers, self.worker_seeds)])
++        return k
++
+     def close(self):
+         """
+         Close all workers

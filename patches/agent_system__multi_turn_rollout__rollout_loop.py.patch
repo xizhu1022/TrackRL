@@ -1,0 +1,487 @@
+--- upstream/agent_system/multi_turn_rollout/rollout_loop.py
++++ ours/agent_system/multi_turn_rollout/rollout_loop.py
+@@ -1,3 +1,4 @@
++from time import perf_counter as _perf
+ # Copyright 2025 Nanyang Technological University (NTU), Singapore
+ # and the verl-agent (GiGPO) team.
+ #
+@@ -13,6 +14,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import os
+ import torch
+ import numpy as np
+ from verl import DataProto
+@@ -23,9 +25,45 @@
+ import uuid
+ from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy, filter_group_data
+ from agent_system.environments import EnvironmentManagerBase
+-from typing import List, Dict
++from typing import List, Dict, Any, Optional
+ from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
+ 
++
++def _skill_input_to_retrieval(s: Dict[str, Any], mode: str = "full") -> str:
++    """Text that was used as input (document side) for this skill in retrieval.
++    mode: 'full' = title + principle + when_to_apply; 'when_to_apply' = only when_to_apply; 'principle' = only principle.
++    """
++    if mode == "when_to_apply":
++        return (s.get("when_to_apply") or "").strip()
++    if mode == "principle":
++        return (s.get("principle") or "").strip()
++    parts = [s.get("title", ""), s.get("principle", ""), s.get("when_to_apply", "")]
++    return ". ".join(p for p in parts if p and str(p).strip()).strip(". ")
++
++
++def _task_step_skill_row(s: Dict[str, Any]) -> Dict[str, Any]:
++    """One row for task_skill or step_skill in snapshot (skill_id, title, input_to_retrieval, similarity, utility, ucb, retrieval_score)."""
++    inp = (s.get("retrieval_obs") or "").strip() or _skill_input_to_retrieval(s, "full")
++    row = {"title": s.get("title", ""), "input_to_retrieval": inp, "similarity": s.get("similarity")}
++    if s.get("skill_id") is not None:
++        row["skill_id"] = s["skill_id"]
++    if "utility" in s:
++        row["utility"] = s["utility"]
++    if "ucb" in s:
++        row["ucb"] = s["ucb"]
++    if "retrieval_score" in s:
++        row["retrieval_score"] = s["retrieval_score"]
++    return row
++
++
++def _snapshot_retrieved_memories(mem: Dict[str, Any], skill_text_mode: str = "full") -> Dict[str, Any]:
++    """For JSON: query_text and per-skill task_skills, step_skills."""
++    return {
++        "query_text": mem.get("query_text", ""),
++        "task_skills": [_task_step_skill_row(s) for s in mem.get("task_skills", [])],
++        "step_skills": [_task_step_skill_row(s) for s in mem.get("step_skills", [])],
++    }
++
+ class TrajectoryCollector:
+     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
+         """
+@@ -67,9 +105,11 @@
+         obs_texts = obs.get('text', None)
+         obs_images = obs.get('image', None)
+         obs_anchors = obs.get('anchor', None)
++        obs_query_texts = obs.get('query_text', None)
+         obs_text = obs_texts[item] if obs_texts is not None else None
+         obs_image = obs_images[item] if obs_images is not None else None
+         obs_anchor = obs_anchors[item] if obs_anchors is not None else None
++        obs_query_text = (obs_query_texts[item] if obs_query_texts is not None and item < len(obs_query_texts) else None) or ""
+         is_multi_modal = obs_image is not None
+ 
+         _obs_anchor = torch_to_numpy(obs_anchor, is_object=True) if isinstance(obs_anchor, torch.Tensor) else obs_anchor
+@@ -87,10 +127,15 @@
+             print(f"Warning: No text observation found!")
+ 
+         
+-        chat = np.array([{
+-            "content": obs_content,
+-            "role": "user",
+-        }])
++        _CHAT_SENTINEL = "\x00CHAT\x00"
++        if obs_content.startswith(_CHAT_SENTINEL):
++            import json as _json
++            chat = np.array(_json.loads(obs_content[len(_CHAT_SENTINEL):]))
++        else:
++            chat = np.array([{
++                "content": obs_content,
++                "role": "user",
++            }])
+         
+         # Apply chat template
+         prompt_with_chat_template = self.tokenizer.apply_chat_template(
+@@ -178,6 +223,7 @@
+             'position_ids': position_ids[0],
+             'raw_prompt_ids': raw_prompt_ids,
+             'anchor_obs': _obs_anchor,
++            'query_text': obs_query_text,
+             'index': item,
+             'data_source': data_source
+         })
+@@ -238,6 +284,10 @@
+             success: Dict[str, np.ndarray],
+             traj_uid: np.ndarray,
+             tool_callings: np.ndarray,
++            per_step_retrieved: Optional[List[List[Dict]]] = None,
++            envs: Optional[Any] = None,
++            enable_dynamic_management: bool = False,
++            with_skills_per_traj: Optional[np.ndarray] = None,
+             ) -> DataProto:
+         """
+         Collect and organize trajectory data, handling batch size adjustments to meet parallel training requirements.
+@@ -254,10 +304,36 @@
+         """
+         batch_size = len(total_batch_list)
+ 
++        wsm_arr = with_skills_per_traj
++        if wsm_arr is None and envs is not None:
++            _w = getattr(envs, "with_skills_mask", None)
++            wsm_arr = np.asarray(_w, dtype=bool).copy() if _w is not None else None
++        if wsm_arr is not None:
++            wsm_arr = np.asarray(wsm_arr, dtype=bool).ravel()
++
+         success_rate = {}
+         for key, value in success.items():
+             success_rate[key] = np.mean(value)
+-        
++
++        # A/B rollout: split success for skill vs no-skill arms (logged as episode/success_rate_* via metric_utils)
++        if (
++            wsm_arr is not None
++            and "success_rate" in success
++            and wsm_arr.shape[0] == batch_size
++        ):
++            st = np.asarray(success["success_rate"], dtype=np.float64).ravel()
++            if st.shape[0] == batch_size:
++                skill_vals = st[wsm_arr]
++                origin_vals = st[~wsm_arr]
++                success_rate["success_rate_skill"] = np.array(
++                    [float(np.mean(skill_vals)) if skill_vals.size > 0 else float("nan")],
++                    dtype=np.float32,
++                )
++                success_rate["success_rate_origin"] = np.array(
++                    [float(np.mean(origin_vals)) if origin_vals.size > 0 else float("nan")],
++                    dtype=np.float32,
++                )
++
+         effective_batch = []
+         for bs in range(batch_size):
+             # sum the rewards for each data in total_batch_list[bs]
+@@ -273,6 +349,8 @@
+                     # success_rate
+                     for key, value in success_rate.items():
+                         data[key] = value
++                    # trajectory index for intrinsic reward / utility (stable after balance_batch)
++                    data['traj_index'] = bs
+ 
+                     effective_batch.append(data)
+             
+@@ -280,6 +358,35 @@
+         gen_batch_output = DataProto.from_single_dict(
+             data=collate_fn(effective_batch)
+         )
++        # Per-step retrieval for recording only: always trajectory-level (len = num_trajectories).
++        # Trainer will pop this before adjust_batch so it never causes length mismatch.
++        if per_step_retrieved is not None:
++            # Must store as an object array with shape (n_traj,), where each cell
++            # is one trajectory-level list[dict]. If we directly call np.array on
++            # list_of_lists and all trajectories share the same step count, NumPy
++            # creates a 2D (n_traj, L) matrix. A later .ravel() would flatten by
++            # step instead of by trajectory, and JSON records would keep only the
++            # global i-th step for sample_i.
++            n_ps = len(per_step_retrieved)
++            _ps_store = np.empty(n_ps, dtype=object)
++            for _ii in range(n_ps):
++                _ps_store[_ii] = list(per_step_retrieved[_ii])
++            gen_batch_output.non_tensor_batch["per_step_retrieved_for_record"] = _ps_store
++
++        # When dynamic management is on: add trajectory-derived keys **expanded to row-level**
++        # so adjust_batch (select_idxs + concat) and balance_batch never see length mismatch.
++        if enable_dynamic_management:
++            traj_idx = np.asarray(gen_batch_output.non_tensor_batch.get("traj_index")).ravel().astype(np.int64)
++            num_rows = len(traj_idx)
++            if success and "success_rate" in success:
++                st = np.asarray(success["success_rate"])
++                gen_batch_output.non_tensor_batch["success_per_traj"] = st[traj_idx]
++            if wsm_arr is not None and wsm_arr.shape[0] == batch_size:
++                gen_batch_output.non_tensor_batch["with_skills_mask"] = wsm_arr[traj_idx]
++            if per_step_retrieved is not None:
++                gen_batch_output.non_tensor_batch["per_step_retrieved_by_traj"] = np.array(
++                    [per_step_retrieved[int(traj_idx[i])] for i in range(num_rows)], dtype=object
++                )
+         return gen_batch_output
+ 
+     def vanilla_multi_turn_loop(
+@@ -304,21 +411,40 @@
+         """
+ 
+         batch_size = len(gen_batch.batch)
++        som_cfg = getattr(getattr(self.config, "env", None), "skills_only_memory", None) or {}
++        # Collect per-step retrievals when using step-level skills (step_only or task_step); envs.retrieved_memories
++        # is set in reset()/step() using that step's task+obs, so we snapshot after each step.
++        mode = (som_cfg.get("skill_gen_mode") or "task_step").strip().lower()
++        if mode not in ("task_only", "step_only", "task_step"):
++            mode = "task_step"
++        collect_per_step = (
++            getattr(envs, "retrieval_memory", None) is not None
++            and mode in ("step_only", "task_step")
++        )
++        per_step_retrieved: Optional[List[List[Dict]]] = [[] for _ in range(batch_size)] if collect_per_step else None
+ 
+         # Initial observations from the environment
+         obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
+ 
+         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
+         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
+-        
+-        if self.config.env.rollout.n > 0: # env grouping
+-            uid_batch = []
++
++        skill_text_mode = som_cfg.get("skill_text_for_retrieval", "full")
++        if collect_per_step and envs.retrieved_memories is not None:
+             for i in range(batch_size):
+-                if i % self.config.env.rollout.n == 0:
+-                    uid = str(uuid.uuid4())
+-                uid_batch.append(uid)
+-            uid_batch = np.array(uid_batch, dtype=object)
+-        else: # no env grouping, set all to the same uid
++                per_step_retrieved[i].append({"step": 0, **_snapshot_retrieved_memories(envs.retrieved_memories[i], skill_text_mode)})
++        
++        # uid = one per "problem" group; traj_uid = one per trajectory. So group_size trajectories share one uid.
++        rollout_n = int(getattr(self.config.env.rollout, 'n', 0) or 0)
++        if rollout_n > 0:
++            # Same uid for consecutive rollout_n indices (align with repeat interleave: traj 0..n-1 = group 0)
++            num_groups = (batch_size + rollout_n - 1) // rollout_n
++            group_uuids = [str(uuid.uuid4()) for _ in range(num_groups)]
++            uid_batch = np.array([group_uuids[i // rollout_n] for i in range(batch_size)], dtype=object)
++            if batch_size <= 64:  # only log when batch is small enough
++                n_unique = len(set(uid_batch.tolist()))
++                print(f"[Rollout] uid grouping: batch_size={batch_size}, rollout.n={rollout_n}, unique uids={n_unique} (expected {num_groups})")
++        else:
+             uid = str(uuid.uuid4())
+             uid_batch = np.array([uid for _ in range(len(gen_batch.batch))], dtype=object)
+         is_done = np.zeros(batch_size, dtype=bool)
+@@ -329,10 +455,39 @@
+         episode_rewards = np.zeros(batch_size, dtype=np.float32)
+         tool_callings = np.zeros(batch_size, dtype=np.float32)
+         # Trajectory collection loop
++        # WHERE DOES A ROLLOUT STEP ACTUALLY SPEND ITS TIME? (2026-09-22 01:2x)
++        # `timing_s/gen` covers this whole loop, so it cannot tell "the GPU is computing"
++        # from "the GPU is waiting for the AppWorld simulator" from "we rebuilt the prompt".
++        # That mattered the moment two experiments with the SAME prompt length (8106 vs
++        # 8097 chars), the same batch settings and the same GPUs came out 5.5x apart in
++        # generation time -- SkillRL w/SFT at 7.8 min/step against D2Skill w/SFT at 42.6.
++        # a reviewer asked for this to be settled rather than guessed, so: three
++        # accumulators, printed once per rollout. Cheap (time.perf_counter per turn) and
++        # it makes the three candidate explanations mutually exclusive:
++        #   prompt-build dominant -> per-turn skill retrieval is the cost
++        #   model dominant        -> GPU work; prefix-cache invalidation would live here
++        #   env dominant          -> the simulator, and more GPUs cannot help
++        _t_pre = _t_model = _t_env = 0.0
++        _n_turns = 0
++        # HOW MANY SEQUENCES WERE ACTUALLY LIVE EACH TURN (2026-09-22 02:0x). After ruling
++        # out prompt length, retrieval cost, the simulator, skills-in-prefix and per-turn
++        # retrieval churn, the remaining candidate for "2.6x slower per turn at the same
++        # prompt length" is batch UNDER-OCCUPANCY: the loop runs until every episode is
++        # done, so an experiment whose episodes finish at very different times spends its
++        # last turns generating for one or two live sequences while paying the full
++        # per-call cost. D2Skill ran 34 turns where SkillRL ran 25, so it has nine more
++        # turns to be under-occupied in. Sum the live count and report the mean.
++        _active_sum = 0
++        # Characters cut off the FRONT of the conversation, summed over envs and turns, plus
++        # how many turns trimmed at all. Zero => the prefix-cache explanation is dead.
++        _trim_sum = 0
++        _trim_turns = 0
+         for _step in range(self.config.env.max_steps):
+             active_masks = np.logical_not(is_done)
+ 
++            _t0 = _perf()
+             batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
++            _t_pre += _perf() - _t0
+ 
+             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
+             non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
+@@ -351,7 +506,9 @@
+ 
+             # pad to be divisible by dp_size
+             batch_input_padded, pad_size = pad_dataproto_to_divisor(batch_input, actor_rollout_wg.world_size)
++            _t0 = _perf()
+             batch_output_padded = actor_rollout_wg.generate_sequences(batch_input_padded)
++            _t_model += _perf() - _t0
+             # # unpad
+             batch_output = unpad_dataproto(batch_output_padded, pad_size=pad_size)
+ 
+@@ -361,9 +518,33 @@
+             batch = batch.union(batch_output)
+             
+             text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
++            if os.environ.get("CAPEVOLVE_DEBUG_ROLLOUT"):
++                print(f"[capevolve-debug] step response[0] (first 400 chars): {text_actions[0][:400]!r}", flush=True)
++                _p = self.tokenizer.batch_decode(batch.batch['prompts'][:1], skip_special_tokens=True)[0]
++                print(f"[capevolve-debug] prompt[0] tail (last 350 chars): {_p[-350:]!r}", flush=True)
+             
++            _t0 = _perf()
+             next_obs, rewards, dones, infos = envs.step(text_actions)
+-
++            _t_env += _perf() - _t0
++            _n_turns += 1
++            try:
++                _active_sum += int(active_masks.sum())
++            except Exception:
++                pass
++            try:
++                _tc = getattr(envs, "_last_trim_chars", None)
++                if _tc:
++                    _trim_sum += sum(_tc.values())
++                    _trim_turns += 1 if any(v > 0 for v in _tc.values()) else 0
++            except Exception:
++                pass
++
++            if collect_per_step and envs.retrieved_memories is not None:
++                for i in range(batch_size):
++                    per_step_retrieved[i].append({
++                        "step": _step + 1,
++                        **_snapshot_retrieved_memories(envs.retrieved_memories[i], skill_text_mode),
++                    })
+             
+             if len(rewards.shape) == 2:
+                 rewards = rewards.squeeze(1)
+@@ -386,7 +567,6 @@
+             assert len(rewards) == batch_size, f"env should return rewards for all environments, got {len(rewards)} rewards for {batch_size} environments"
+             batch.non_tensor_batch['rewards'] = torch_to_numpy(rewards, is_object=True)
+             batch.non_tensor_batch['active_masks'] = torch_to_numpy(active_masks, is_object=True)
+-            
+             # Update episode lengths for active environments
+             batch_list: list[dict] = to_list_of_dict(batch)
+ 
+@@ -404,14 +584,23 @@
+             if is_done.all():
+                 break
+         
++        # One line per rollout, so a step's cost is attributable without a rerun.
++        print(f"[rollout-timing] step={getattr(self, '_ct_step', '?')} turns={_n_turns} "
++              f"prompt_build={_t_pre:.1f}s model={_t_model:.1f}s env={_t_env:.1f}s "
++              f"mean_active={_active_sum / max(_n_turns, 1):.1f} "
++              f"trim_turns={_trim_turns}/{_n_turns} trim_chars={_trim_sum} "
++              f"(env share {100*_t_env/max(_t_pre+_t_model+_t_env,1e-9):.0f}%)", flush=True)
+         success: Dict[str, np.ndarray] = envs.success_evaluator(
+                     total_infos=total_infos,
+                     total_batch_list=total_batch_list,
+                     episode_rewards=episode_rewards, 
+                     episode_lengths=episode_lengths,
+                     )
+-        
+-        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
++        wsm_traj = getattr(envs, "with_skills_mask", None)
++        if wsm_traj is not None:
++            wsm_traj = np.asarray(wsm_traj, dtype=bool).copy()
++
++        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, per_step_retrieved, wsm_traj
+     
+     def dynamic_multi_turn_loop(
+             self,
+@@ -442,6 +631,7 @@
+         total_success = []
+         total_traj_uid = []
+         total_tool_callings = []
++        total_wsm_chunks: List[np.ndarray] = []
+         try_count: int = 0
+         max_try_count = self.config.algorithm.filter_groups.max_num_gen_batches
+ 
+@@ -451,12 +641,12 @@
+                 print(f"valid num={len(total_batch_list)} < target num={self.config.data.train_batch_size * self.config.env.rollout.n}. Keep generating... ({try_count}/{max_try_count})")
+             try_count += 1
+ 
+-            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = self.vanilla_multi_turn_loop(
++            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, _, wsm_traj = self.vanilla_multi_turn_loop(
+                 gen_batch=gen_batch,
+                 actor_rollout_wg=actor_rollout_wg,
+                 envs=envs,
+             )
+-            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(batch_list=batch_list, 
++            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, wsm_traj = filter_group_data(batch_list=batch_list, 
+                                                                                                 episode_rewards=episode_rewards, 
+                                                                                                 episode_lengths=episode_lengths, 
+                                                                                                 success=success, 
+@@ -464,6 +654,7 @@
+                                                                                                 tool_callings=tool_callings, 
+                                                                                                 config=self.config,
+                                                                                                 last_try=(try_count == max_try_count),
++                                                                                                with_skills_per_traj=wsm_traj,
+                                                                                                 )
+             
+             total_batch_list += batch_list
+@@ -472,14 +663,17 @@
+             total_success.append(success)
+             total_traj_uid.append(traj_uid)
+             total_tool_callings.append(tool_callings)
++            if wsm_traj is not None:
++                total_wsm_chunks.append(np.asarray(wsm_traj, dtype=bool))
+ 
+         total_episode_rewards = np.concatenate(total_episode_rewards, axis=0)
+         total_episode_lengths = np.concatenate(total_episode_lengths, axis=0)
+         total_success = {key: np.concatenate([success[key] for success in total_success], axis=0) for key in total_success[0].keys()}
+         total_traj_uid = np.concatenate(total_traj_uid, axis=0)
+         total_tool_callings = np.concatenate(total_tool_callings, axis=0)
++        total_wsm = np.concatenate(total_wsm_chunks, axis=0) if total_wsm_chunks else None
+ 
+-        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings
++        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings, total_wsm
+ 
+     def multi_turn_loop(
+             self,
+@@ -502,19 +696,49 @@
+         """
+         if is_train:
+             gen_batch = gen_batch.repeat(repeat_times=self.config.env.rollout.n, interleave=True)
+-            
++
++        # Throughput option (default off): one inference-engine wake-up per rollout instead of one per turn.
++        # `and hasattr(...)` used to fold "not supported by this tree" into the same result as
++        # "not requested": on a tree without the ROCm sticky shim (this one -- the v6 AppWorld
++        # port ships the shim's TEST but not the shim), KEEP_ENGINE_AWAKE=True was silently
++        # ignored and the run just went the slow path. Refuse instead. Three separate defects
++        # tonight had this exact shape -- SKILLS defaulting to 0, a hard-coded `test_normal`,
++        # and a guard justified by a duplicate row that did not exist -- so make the
++        # unsupported case impossible to mistake for the off case. (internal review)
++        _want_awake = bool(self.config.trainer.get("keep_rollout_engine_awake", False))
++        if _want_awake and not hasattr(actor_rollout_wg, "release_rollout_engine"):
++            raise RuntimeError(
++                "trainer.keep_rollout_engine_awake=True but this tree's worker has no "
++                "release_rollout_engine(): the ROCm sticky shim (enter_sticky/exit_sticky in "
++                "verl/workers/sharding_manager/fsdp_vllm.py plus the fsdp_workers.py hooks) is "
++                "not present. Port all three files together (including "
++                "tests_appworld/test_keep_engine_awake.py) or leave the option off -- half of "
++                "it is worse than none, because the engine would then never be released.")
++        _keep_awake = _want_awake
++        if _keep_awake:
++            gen_batch.meta_info["keep_rollout_engine_awake"] = True
++            try:
++                return self._multi_turn_loop_impl(gen_batch, actor_rollout_wg, envs, is_train)
++            finally:
++                actor_rollout_wg.release_rollout_engine()
++        return self._multi_turn_loop_impl(gen_batch, actor_rollout_wg, envs, is_train)
++
++    def _multi_turn_loop_impl(self, gen_batch: DataProto, actor_rollout_wg, envs: EnvironmentManagerBase, is_train: bool = True) -> DataProto:
+         # Initial observations from the environment
++        per_step_retrieved = None
++        total_wsm: Optional[np.ndarray] = None
+         if self.config.algorithm.filter_groups.enable and is_train:
+             # Dynamic Sampling (for DAPO and Dynamic GiGPO)
+-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings = \
++            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings, total_wsm = \
+                 self.dynamic_multi_turn_loop(
+                 gen_batch=gen_batch,
+                 actor_rollout_wg=actor_rollout_wg,
+                 envs=envs,
+             )
++            per_step_retrieved = None
+         else:
+             # Vanilla Sampling   
+-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings = \
++            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings, per_step_retrieved, total_wsm = \
+                 self.vanilla_multi_turn_loop(
+                 gen_batch=gen_batch,
+                 actor_rollout_wg=actor_rollout_wg,
+@@ -527,6 +751,8 @@
+         
+ 
+         # Create trajectory data
++        som_cfg = (self.config.env.get("skills_only_memory") or {}) if hasattr(self.config, "env") else {}
++        enable_dynamic_management = bool(som_cfg.get("enable_dynamic_management", False))
+         gen_batch_output: DataProto = self.gather_rollout_data(
+             total_batch_list=total_batch_list,
+             episode_rewards=total_episode_rewards,
+@@ -534,6 +760,10 @@
+             success=total_success,
+             traj_uid=total_traj_uid,
+             tool_callings=totoal_tool_callings,
++            per_step_retrieved=per_step_retrieved,
++            envs=envs,
++            enable_dynamic_management=enable_dynamic_management,
++            with_skills_per_traj=total_wsm,
+         )
+         
+         return gen_batch_output

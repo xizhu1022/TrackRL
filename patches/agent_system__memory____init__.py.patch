@@ -1,0 +1,13 @@
+--- upstream/agent_system/memory/__init__.py
++++ ours/agent_system/memory/__init__.py
+@@ -13,4 +13,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-from .memory import SimpleMemory, SearchMemory
+\ No newline at end of file
++from .memory import SimpleMemory, SearchMemory
++from .retrieval_memory import RetrievalMemory
++from .skills_only_memory import SkillsOnlyMemory
++from .skill_updater import SkillUpdater, skill_updater_kwargs_from_config
+\ No newline at end of file

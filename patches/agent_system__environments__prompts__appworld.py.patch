@@ -1,0 +1,21 @@
+--- upstream/agent_system/environments/prompts/appworld.py
++++ ours/agent_system/environments/prompts/appworld.py
+@@ -148,8 +148,7 @@
+ Your task is: {task_description}
+ 
+ Now it's your turn to generate code to solve the task.
+-You should first reason step-by-step about which APIs to call, what arguments to use, and how to build your code block to complete the task. This reasoning process MUST be enclosed within <think> </think> tags.
+-Once you've finished your reasoning, you present the solution code body within <code> </code> tags.
++Now write the python code for this step. Your ENTIRE response must be valid python code: no markdown fences, no tags, no prose outside of code. Put any reasoning or planning in # comments inside the code, like the example above.
+ """
+ 
+ 
+@@ -290,6 +289,5 @@
+ {action_history}
+ 
+ Now you are at step {current_step} and it's your turn to generate code for this step.
+-First, you MUST carefully reflect on the history of interactions and the most recent error messages. Then, reason about what should be done next, which APIs to call, what arguments to use, and how to build your code block to complete the task. This reasoning process MUST be enclosed within <think> </think> tags.
+-Once you've finished your reflexion and reasoning, you present the solution code body within <code> </code> tags.
++First, carefully reflect (in # comments) on the history of interactions and the most recent error messages. Then now write the python code for this step. Your ENTIRE response must be valid python code: no markdown fences, no tags, no prose outside of code. Put any reasoning or planning in # comments inside the code, like the example above.
+ """
+\ No newline at end of file

@@ -1,0 +1,55 @@
+--- upstream/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ ours/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ 
+ import os
++import shutil
+ import warnings
+ from typing import Optional, Union
+ 
+@@ -150,13 +151,17 @@
+         # record the previous global step
+         self.previous_global_step = global_step
+ 
+-        # remove previous local_path
+-        if max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0 and len(self.previous_saved_paths) >= max_ckpt_to_keep:
+-            keep_start = len(self.previous_saved_paths) - max_ckpt_to_keep + 1
+-            self.remove_previous_save_local_path(self.previous_saved_paths[:keep_start])
+-            self.previous_saved_paths = self.previous_saved_paths[keep_start:]
+-
+-        local_path = self.local_mkdir(local_path)
++        # NOTE(cap-evolve): write into "<path>.incomplete" and rename only once every rank has finished, and rotate
++        # old checkpoints only AFTER that rename. A crash during a save used to leave a half-written checkpoint under
++        # the real name (unloadable, and the tracker file never updated) while an older one had already been deleted
++        # at the start of the save; resume then had nothing to fall back on. With the staging directory a failed save
++        # leaves the previous checkpoints untouched and only a leftover *.incomplete directory.
++        final_path = os.path.abspath(local_path) if os.path.isabs(local_path) else os.path.abspath(os.path.join(os.getcwd(), local_path))
++        staging_path = final_path + ".incomplete"
++        if self.rank == 0 and os.path.isdir(staging_path):
++            shutil.rmtree(staging_path, ignore_errors=True)   # abandoned by an earlier failed save
++        torch.distributed.barrier()
++        local_path = self.local_mkdir(staging_path)
+         torch.distributed.barrier()
+ 
+         # every rank will save its own model and optim shard
+@@ -249,4 +254,19 @@
+             # wait for rank0 to dump hf_model to local
+             torch.distributed.barrier()
+ 
++        # every rank has written its shards: publish the checkpoint under its real name, then rotate old ones
++        torch.distributed.barrier()
++        if self.rank == 0:
++            if os.path.isdir(final_path):
++                shutil.rmtree(final_path, ignore_errors=True)   # a previous incomplete attempt under the real name
++            os.rename(staging_path, final_path)
++            print(f"[rank-0]: checkpoint published: {final_path}")
++        torch.distributed.barrier()
++        local_path = final_path
++
++        if max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0 and len(self.previous_saved_paths) >= max_ckpt_to_keep:
++            keep_start = len(self.previous_saved_paths) - max_ckpt_to_keep + 1
++            self.remove_previous_save_local_path(self.previous_saved_paths[:keep_start])
++            self.previous_saved_paths = self.previous_saved_paths[keep_start:]
++
+         self.previous_saved_paths.append(local_path)

@@ -1,0 +1,156 @@
+--- upstream/agent_system/environments/env_package/appworld/projection.py
++++ ours/agent_system/environments/env_package/appworld/projection.py
+@@ -13,50 +13,113 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-import torch
+-import random
+-from typing import List
++# NOTE(cap-evolve): rewritten for the official AppWorld response convention.
++# The stock verl-agent projection required `<think>...</think><code>...</code>`,
++# a format Qwen3-4B-Instruct-2507 essentially never produces (0/32 offline probe;
++# it opens with `<tool_call>` instead). AppWorld's official ReAct prompt instead
++# asks for a bare python code block with reasoning in # comments, which the same
++# model follows >99% of the time. The template tail was changed accordingly, and
++# this projection extracts/validates plain python (with tolerant fallbacks for
++# fenced or tagged variants), using ast.parse as the validity check.
++
++import ast
+ import re
++from typing import List
++
++_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
++_OPEN_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*)\Z", re.DOTALL)
++_CODE_TAG_RE = re.compile(r"<code>(.*?)</code>", re.DOTALL)
++
++
++def _parses(code: str) -> bool:
++    try:
++        ast.parse(code)
++        return True
++    except (SyntaxError, ValueError, MemoryError, RecursionError):
++        # ValueError: null bytes; MemoryError / RecursionError: the parser stack overflows on absurdly nested model
++        # output (seen with the base model on a second cluster, 2026-09-19) -- all mean 'not parseable', same branch as a syntax error
++        return False
++
++
++def _parse_dropping_tail(code: str, max_drop: int = 5):
++    """A response cut off at the token limit usually breaks only its last
++    line(s); retry the parse with the tail progressively removed."""
++    lines = code.splitlines()
++    for drop in range(1, min(max_drop, len(lines)) + 1):
++        candidate = "\n".join(lines[:-drop]).strip()
++        if candidate and _parses(candidate):
++            return candidate
++    return None
++
++
++def _extract_code(text: str):
++    """Return (code, valid) from a model response."""
++    text = text.strip()
++    # strip stray tool_call / think wrappers the base model sometimes emits
++    for tag in ("<tool_call>", "</tool_call>", "<think>", "</think>", "<thinking>", "</thinking>"):
++        text = text.replace(tag, "")
++    text = text.strip()
++
++    # 1) whole response is valid python (official convention)
++    if text and _parses(text):
++        return text, True
++
++    # 1b) truncated whole-python response: last line(s) cut mid-statement
++    fixed = _parse_dropping_tail(text)
++    if fixed:
++        return fixed, True
++
++    # 2) fenced code block(s)
++    fences = _FENCE_RE.findall(text)
++    if fences:
++        code = "\n".join(f.strip() for f in fences)
++        if _parses(code):
++            return code, True
++        fixed = _parse_dropping_tail(code)
++        if fixed:
++            return fixed, True
++
++    # 2b) unclosed fence (response hit the token limit before the closing ```)
++    if not fences:
++        m = _OPEN_FENCE_RE.search(text)
++        if m:
++            code = m.group(1).strip()
++            if _parses(code):
++                return code, True
++            fixed = _parse_dropping_tail(code)
++            if fixed:
++                return fixed, True
++
++    # 3) <code> tags
++    tags = _CODE_TAG_RE.findall(text)
++    if tags:
++        code = "\n".join(t.strip() for t in tags)
++        if _parses(code):
++            return code, True
++
++    # 4) salvage: drop leading prose lines until the remainder parses
++    lines = text.splitlines()
++    for start in range(1, min(len(lines), 60)):
++        candidate = "\n".join(lines[start:]).strip()
++        if candidate and _parses(candidate):
++            return candidate, True
++        fixed = _parse_dropping_tail(candidate)
++        if fixed and len(fixed) > 20:
++            return fixed, True
++
++    return text[-100:], False
+ 
+ 
+ def appworld_projection(actions: List[str]):
+     """
+-    An function to process the actions
+-    actions: the list of actions to be processeed, it is a list of strings.
++    Process raw model responses into executable AppWorld actions.
++    actions: list of raw response strings; modified in place.
++    Returns (actions, valids) where valids[i] == 1 iff a syntactically
++    valid python block was recovered.
+     """
+     valids = [0] * len(actions)
+-
+     for i in range(len(actions)):
+-        original_str = actions[i]  # keep the original string
+-
+-        # Attempt to extract the substring within <code>...</code>
+-        start_tag = "<code>"
+-        end_tag = "</code>"
+-        start_idx = actions[i].find(start_tag)
+-        end_idx = actions[i].find(end_tag)
+-        try:
+-            if start_idx == -1 or end_idx == -1:
+-                # If we can't find a valid <code>...</code> block, mark as invalid
+-                extracted_action = actions[i][-100:]
+-                valids[i] = 0
+-                actions[i] = extracted_action
+-                continue
+-
+-            # Extract just the content between the tags
+-            extracted_action = actions[i][start_idx + len(start_tag):end_idx]
+-
+-            actions[i] = extracted_action
+-            valids[i] = 1
+-
+-        except:
+-            extracted_action = actions[i][-100:]
+-            valids[i] = 0
+-            actions[i] = extracted_action
+-
+-        # check <think>...</think>
+-        think_start_idx = original_str.find("<think>")
+-        think_end_idx = original_str.find("</think>")
+-        if think_start_idx == -1 or think_end_idx == -1:
+-            valids[i] = 0
+-
+-    return actions, valids
+\ No newline at end of file
++        code, ok = _extract_code(actions[i])
++        actions[i] = code
++        valids[i] = 1 if ok else 0
++    return actions, valids

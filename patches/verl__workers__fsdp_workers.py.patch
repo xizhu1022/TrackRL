@@ -1,0 +1,57 @@
+--- upstream/verl/workers/fsdp_workers.py
++++ ours/verl/workers/fsdp_workers.py
+@@ -596,9 +596,27 @@
+                 processing_class=self.processor if self.processor is not None else self.tokenizer,
+                 checkpoint_contents=self.config.actor.checkpoint.contents,
+             )
++    def _sleep_rollout_engine(self):
++        """Release the rollout engine's GPU memory before a phase that needs it.
++
++        Intentionally NOT decorated with @register: it is called only from inside the worker, so it
++        must not be exposed as a remote method, and DP_COMPUTE_PROTO dispatch would be wrong for a
++        method that takes no data argument.
++
++        The rollout sharding manager no longer sleeps on every __exit__ (it is entered once per
++        environment turn, so that cost was paid up to env.max_steps times per rollout). Every phase
++        that needs the KV-cache memory back, or that mutates the actor weights, calls this first.
++        Idempotent, and a no-op on workers that have no rollout engine.
++        """
++        mgr = getattr(self, "rollout_sharding_manager", None)
++        if mgr is not None and hasattr(mgr, "sleep_engine"):
++            mgr.sleep_engine()
++
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def update_actor(self, data: DataProto):
++        # rollout engine holds the KV cache across turns now; reclaim it before this phase
++        self._sleep_rollout_engine()
+         # Support all hardwares
+         data = data.to(get_torch_device().current_device())
+ 
+@@ -671,6 +689,8 @@
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def compute_log_prob(self, data: DataProto):
++        # rollout engine holds the KV cache across turns now; reclaim it before this phase
++        self._sleep_rollout_engine()
+         # when is_lora is True, we use the actor without lora applied to calculate the log_prob
+         # which is mostly used for ref log_prob calculation
+         assert self._is_actor
+@@ -713,6 +733,8 @@
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def compute_ref_log_prob(self, data: DataProto):
++        # rollout engine holds the KV cache across turns now; reclaim it before this phase
++        self._sleep_rollout_engine()
+         if self._is_lora:
+             # if _is_lora, actor without lora applied is the ref
+             data.meta_info['is_lora'] = True
+@@ -748,6 +770,8 @@
+ 
+     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
++        # rollout engine holds the KV cache across turns now; reclaim it before this phase
++        self._sleep_rollout_engine()
+         # only support save and load ckpt for actor
+         assert self._is_actor
+ 

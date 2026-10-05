@@ -1,0 +1,312 @@
+--- upstream/agent_system/environments/env_package/appworld/envs.py
++++ ours/agent_system/environments/env_package/appworld/envs.py
+@@ -18,9 +18,36 @@
+ import ray
+ import time
+ 
+-from appworld import AppWorld, load_task_ids
+-
+-def load_available_ports(port_file="appworld_ports.ports"):
++# NOTE(cap-evolve): the `appworld` pip package pins pydantic<2 while vllm needs
++# pydantic>=2, so we cannot import appworld in this env. The AppWorld environment
++# server exposes everything we need over REST; use a thin HTTP client instead.
++import requests
++
++
++def load_task_ids(dataset_name):
++    override = os.environ.get("CAPEVOLVE_TASK_IDS")
++    if override:
++        return [t.strip() for t in override.split(",") if t.strip()]
++    root = os.environ.get("APPWORLD_ROOT")
++    if not root:
++        raise RuntimeError("APPWORLD_ROOT must point to the AppWorld data root.")
++    path = os.path.join(root, "data", "datasets", f"{dataset_name}.txt")
++    with open(path) as f:
++        return [line.strip() for line in f if line.strip()]
++
++def load_available_ports(port_file=None):
++    # NO SHARED DEFAULT: two runs on one machine that both fall back to the same port table
++    # read the same file and connect to each other's environment servers. Never triggered
++    # here because our launchers set a per-experiment name -- which is why it survived.
++    if not port_file:
++        port_file = os.environ.get("CAPEVOLVE_PORT_FILE")
++    if not port_file:
++        _exp = os.environ.get("EXPERIMENT_NAME")
++        if not _exp:
++            raise RuntimeError(
++                "CAPEVOLVE_PORT_FILE/EXPERIMENT_NAME unset: two AppWorld runs on one machine "
++                "would share one port table and connect to each other's servers")
++        port_file = f"appworld_ports_{_exp}.ports"
+     """
+     Load available port list from file
+     """
+@@ -49,27 +76,129 @@
+         self.current_step_count = 0
+         self.max_interactions = max_interactions
+         self.worker_id = worker_id
+-        
++        self.port = port
++        self.server_proc = None
++        self.recycled = False  # server replaced mid-episode; further steps are no-ops
++        self.respawn_on_initialize = 0  # fix1: servers respawned because initialize was refused after a passing health check
++
+         self.url = f"http://0.0.0.0:{port}"
+ 
++    def _restart_server(self):
++        """Spawn a pristine AppWorld server for this worker (kills any prior one).
++
++        RL exploration executes arbitrary generated code inside the server
++        process; long-lived servers accumulate corrupted global state (verified:
++        fresh servers 4/4 task success, 2-day-old servers 0/4). A fresh process
++        per episode removes that failure class entirely."""
++        import subprocess, signal, random
++        appworld_bin = os.environ["CAPEVOLVE_APPWORLD_BIN"]
++        appworld_root = os.environ["APPWORLD_ROOT"]
++        # stagger to avoid a thundering herd when a whole batch resets at once
++        # (168 simultaneous spawns at validation time starved some startups)
++        time.sleep(random.uniform(0, 8.0))
++        for attempt in range(2):
++            if self.server_proc is not None:
++                for killer in (
++                    lambda: os.killpg(os.getpgid(self.server_proc.pid), signal.SIGKILL),
++                    lambda: self.server_proc.kill(),
++                ):
++                    try:
++                        killer()
++                    except Exception:
++                        pass
++                try:
++                    self.server_proc.wait(timeout=10)
++                except Exception:
++                    pass
++                self.server_proc = None
++            # belt and braces: whoever still holds the port must go, otherwise
++            # orphaned servers accumulate (~850MB each) until the host runs out of RAM
++            subprocess.run(["fuser", "-k", "-9", f"{self.port}/tcp"], capture_output=True)
++            time.sleep(1.0)
++            self.server_proc = subprocess.Popen(
++                [appworld_bin, "serve", "environment", "--port", str(self.port)],
++                cwd=appworld_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                start_new_session=True,
++            )
++            deadline = time.time() + 240
++            while time.time() < deadline:
++                try:
++                    if requests.get(self.url + "/", timeout=3).status_code == 200:
++                        return
++                except Exception:
++                    pass
++                time.sleep(2.0)
++        raise RuntimeError(f"AppWorld server on port {self.port} failed to come up after 2 attempts.")
++
++    def _recycle_server_after_failure(self):
++        """Replace this worker's server so memory held by the failed episode is freed."""
++        if not os.environ.get("CAPEVOLVE_SPAWN_SERVERS"):
++            return
++        self.recycled = True
++        try:
++            self._restart_server()
++        except Exception:
++            pass  # reset() restarts it again before the next episode
++
++    def _post(self, method, payload, timeout=180, retries=3):
++        last_err = None
++        for attempt in range(retries):
++            try:
++                resp = requests.post(f"{self.url}/{method}", json=payload, timeout=timeout)
++                resp.raise_for_status()
++                return resp.json()
++            except Exception as e:  # noqa: BLE001 - retry on any transport error
++                last_err = e
++                time.sleep(2 * (attempt + 1))
++        raise RuntimeError(f"AppWorld server call '{method}' failed on {self.url}: {last_err}")
++
+     def reset(self, task_id):
+         """Reset the environment with a new task."""
+-        if self.env is not None:
+-            self.env.close()
+-            time.sleep(2)
++        if os.environ.get("CAPEVOLVE_SPAWN_SERVERS"):
++            self._restart_server()
++        elif self.env is not None:
++            try:
++                self._post("close", {"task_id": self.env}, retries=1)
++            except Exception:
++                pass
++            time.sleep(1)
+ 
+         self.current_step_count = 0
++        self.recycled = False
+ 
+-        self.env = AppWorld(
+-            task_id=task_id,
+-            experiment_name=f'default_{self.worker_id}',
+-            remote_environment_url=self.url,
+-        )
++        # NO DEFAULT: this string is the only thing separating one experiment's AppWorld
++        # task databases and evaluation output from another's. With the literal "default",
++        # six concurrent runs shared one namespace for 18 hours (2026-09-20/21).
++        _prefix = os.environ.get("CAPEVOLVE_EXP_PREFIX") or os.environ.get("EXPERIMENT_NAME")
++        if not _prefix:
++            raise RuntimeError(
++                "CAPEVOLVE_EXP_PREFIX/EXPERIMENT_NAME unset: AppWorld task outputs would "
++                "share one namespace across experiments and silently cross-contaminate")
++        payload = {
++            "task_id": task_id,
++            "experiment_name": f"{_prefix}_{self.worker_id}",
++            "max_interactions": self.max_interactions + 10,
++        }
++        try:
++            init = self._post("initialize", payload)["output"]
++        except RuntimeError as e:
++            # fix1: a freshly spawned server can answer the GET / health check and then die before the first
++            # real request (AMD 2026-09-20: 8/128 servers, "Connection refused" on initialize). In spawn mode
++            # the server is disposable: respawn once and retry instead of killing the whole run; a second
++            # failure still raises. Logged + counted so the underlying death rate stays visible.
++            if not os.environ.get("CAPEVOLVE_SPAWN_SERVERS"):
++                raise
++            self.respawn_on_initialize += 1
++            print(f"[AppWorldEnv] respawn-on-initialize worker={self.worker_id} port={self.port} "
++                  f"count={self.respawn_on_initialize} task={task_id} err={str(e)[:160]}", flush=True)
++            self._restart_server()
++            init = self._post("initialize", payload)["output"]
++        self.env = task_id
+ 
+-        obs = self.env.task.instruction
++        obs = init["instruction"]
+         info = {
+             "task_id": task_id,
+-            "supervisor": dict(self.env.task.supervisor),
++            "supervisor": dict(init["supervisor"]),
+         }
+         return obs, info
+ 
+@@ -77,15 +206,43 @@
+         """Execute one step in the environment."""
+         if self.env is None:
+             raise RuntimeError("Environment not reset before step. Please call reset() first.")
++        if self.recycled:
++            # the rollout loop keeps stepping finished envs; the task is gone from
++            # the fresh server, so just report the episode as already over
++            return ("", 0.0, True, {"won": False, "step_count": self.current_step_count})
+ 
+         self.current_step_count += 1
+ 
+-        obs = self.env.execute(action)
+-
+-        done = self.env.task_completed() or (self.current_step_count >= self.max_interactions)
++        try:
++            obs = self._post("execute", {"task_id": self.env, "code": action})["output"]
++        except RuntimeError as e:
++            # Server-side failure (e.g. AppWorld's log serializer chokes on exotic
++            # arguments like `...`). End the episode as a failure instead of
++            # killing the whole training run.
++            self._recycle_server_after_failure()
++            return (f"Execution failed with an environment server error.", 0.0, True,
++                    {"won": False, "step_count": self.current_step_count})
++
++        if isinstance(obs, str) and "Execution timed out after" in obs:
++            # AppWorld's 100 s timeout stops runaway code but keeps whatever it
++            # allocated in the REPL namespace (09-15: `liked_pages.extend(liked_pages)`
++            # grew one server to 176 GB and OOM-killed training). Kill the server
++            # to free that memory and end the episode as a failure.
++            self._recycle_server_after_failure()
++            return (obs, 0.0, True, {"won": False, "step_count": self.current_step_count})
++
++        try:
++            completed = self._post("task_completed", {"task_id": self.env})["output"]
++        except RuntimeError:
++            completed = True
++        done = completed or (self.current_step_count >= self.max_interactions)
+ 
+         if done:
+-            is_success = self.env.evaluate().success
++            try:
++                result = self._post("evaluate", {"task_id": self.env, "suppress_errors": True})["output"]
++            except RuntimeError:
++                result = {}
++            is_success = bool(result.get("success", False))
+ 
+             reward = 10.0 if is_success else 0.0
+             info = {"won": is_success, "step_count": self.current_step_count}
+@@ -98,7 +255,10 @@
+     def close(self):
+         """Close the environment."""
+         if self.env is not None:
+-            self.env.close()
++            try:
++                self._post("close", {"task_id": self.env}, retries=1)
++            except Exception:
++                pass
+ 
+ 
+ class AppWorldEnvs:
+@@ -115,9 +275,15 @@
+                  group_n,
+                  start_server_id,
+                  resources_per_worker,
+-                 port_file="appworld_ports.ports"
++                 port_file=None,
++                 sweep=False,
+                  ):
+         super().__init__()
++        # sweep=True (offline evaluation of a whole split): reset() hands out consecutive chunks of the
++        # task list in file order instead of a random draw, wrapping at the end, so N = len(split)/env_num
++        # resets cover every task exactly once and the next pass sees the same chunks again.
++        self.sweep = bool(sweep)
++        self._sweep_pos = 0
+ 
+         self.dataset_name = dataset_name
+         self.max_interactions = max_interactions
+@@ -125,6 +291,8 @@
+         self.group_n = group_n
+         self.num_processes = env_num * group_n
+         self.task_ids = load_task_ids(dataset_name)
++        if self.sweep and len(self.task_ids) % max(1, env_num) != 0:
++            raise ValueError(f"sweep evaluation needs env_num to divide the split: {len(self.task_ids)} tasks in '{dataset_name}', env_num={env_num}")
+    
+         if self.env_num > len(self.task_ids):
+             raise ValueError(f"Env_num ({self.env_num}) exceeds available task_ids in '{self.dataset_name}' ({len(self.task_ids)}). Please reducing env_num to {len(self.task_ids)}.")
+@@ -188,13 +356,22 @@
+ 
+         return obs_list, reward_list, done_list, info_list
+ 
+-    def reset(self):
++    def reset(self, task_ids=None):
+         """
+         Reset all worker environments simultaneously, 
+         returning each environment's initial observation and info.
++        task_ids: optional explicit list of env_num task ids (used to replay the previous
++        validation batch for the scaffold-free pass); default = a random draw as before.
+         """
+-        # randomly select self.env_num task_id from self.task_ids
+-        task_id = np.random.choice(self.task_ids, self.env_num, replace=False)
++        if task_ids is not None:
++            task_id = np.asarray(list(task_ids), dtype=object)
++            assert len(task_id) == self.env_num, f"need {self.env_num} task ids, got {len(task_id)}"
++        elif self.sweep:
++            task_id = np.asarray(self.task_ids[self._sweep_pos:self._sweep_pos + self.env_num], dtype=object)
++            self._sweep_pos = (self._sweep_pos + self.env_num) % len(self.task_ids)
++        else:
++            # randomly select self.env_num task_id from self.task_ids
++            task_id = np.random.choice(self.task_ids, self.env_num, replace=False)
+         # repeat task_id group_n times
+         task_id = np.repeat(task_id, self.group_n).tolist()
+ 
+@@ -242,6 +419,7 @@
+                         group_n=1,
+                         start_server_id=0,
+                         resources_per_worker={"num_cpus": 0.1},
++                        sweep=False,
+                         ):
+ 
+     return AppWorldEnvs(
+@@ -251,5 +429,6 @@
+         env_num=env_num,
+         group_n=group_n,
+         start_server_id=start_server_id,
+-        resources_per_worker=resources_per_worker
++        resources_per_worker=resources_per_worker,
++        sweep=sweep,
+     )
+\ No newline at end of file

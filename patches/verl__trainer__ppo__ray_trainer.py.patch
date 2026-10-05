@@ -1,0 +1,2518 @@
+--- upstream/verl/trainer/ppo/ray_trainer.py
++++ ours/verl/trainer/ppo/ray_trainer.py
+@@ -20,6 +20,8 @@
+ 
+ import json
+ import os
++import re
++import random
+ import uuid
+ from collections import defaultdict
+ from contextlib import contextmanager
+@@ -63,6 +65,7 @@
+ from gigpo import core_gigpo
+ 
+ from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
++from agent_system.memory.skill_updater import SkillUpdater, skill_updater_kwargs_from_config
+ 
+ WorkerType = Type[Worker]
+ 
+@@ -197,7 +200,27 @@
+ 
+     return data, metrics
+ 
+-def apply_invalid_action_penalty(data: DataProto, invalid_action_penalty_coef=float):
++def _has_think_block(text: str) -> bool:
++    """Return True if text contains a non-empty <think>...</think> or <thinking>...</thinking> block."""
++    if not text:
++        return False
++    # <think>...</think> (content may include newlines)
++    think_match = re.search(r'<think>\s*(.*?)\s*</think>', text, re.DOTALL | re.IGNORECASE)
++    if think_match and think_match.group(1).strip():
++        return True
++    # <thinking>...</thinking>
++    thinking_match = re.search(r'<thinking>\s*(.*?)\s*</thinking>', text, re.DOTALL | re.IGNORECASE)
++    if thinking_match and thinking_match.group(1).strip():
++        return True
++    return False
++
++
++def apply_invalid_action_penalty(
++    data: DataProto,
++    invalid_action_penalty_coef=float,
++    tokenizer=None,
++    use_think_penalty: bool = True,
++):
+     reward_tensor = data.batch['token_level_scores']
+     if 'step_rewards' in data.batch.keys():
+         step_rewards = data.batch['step_rewards']
+@@ -211,14 +234,23 @@
+         valid_response_length = data_item.batch['attention_mask'][prompt_length:].sum()
+ 
+         action_valids = data_item.non_tensor_batch['is_action_valid'].astype(np.float32)
+-        action_invalids = torch.tensor(1 - action_valids, dtype=torch.float32, device=prompt_ids.device).squeeze(0)
+-        # invalid action penalty
+-        # assert reward_tensor[i, valid_response_length - 1] != 0.0, f'i={i}'
+-        reward_tensor[i, valid_response_length - 1] -= invalid_action_penalty_coef * action_invalids
++        # Step valid only when BOTH think and action are valid; otherwise penalize (same pattern as action-only)
++        step_valid = float(action_valids) if action_valids.ndim == 0 else float(action_valids.item())
++        if use_think_penalty and tokenizer is not None:
++            response_ids = data_item.batch['responses']
++            response_length = int(valid_response_length.item())
++            response_ids_trim = response_ids[:response_length]
++            if hasattr(response_ids_trim, 'cpu'):
++                response_ids_trim = response_ids_trim.cpu().tolist()
++            response_text = tokenizer.decode(response_ids_trim, skip_special_tokens=False)
++            if not _has_think_block(response_text):
++                step_valid = 0.0
++        step_invalids = torch.tensor(1.0 - step_valid, dtype=torch.float32, device=prompt_ids.device)
++        reward_tensor[i, valid_response_length - 1] -= invalid_action_penalty_coef * step_invalids
+ 
+         if 'step_rewards' in data.batch.keys():
+-            step_rewards[i] -= invalid_action_penalty_coef * action_invalids
+-    
++            step_rewards[i] -= invalid_action_penalty_coef * step_invalids
++
+     valid_action_ratio = np.mean(data.non_tensor_batch['is_action_valid'].astype(np.float32)).item()
+     metrics = {'episode/valid_action_ratio': valid_action_ratio}
+     return data, metrics
+@@ -383,6 +415,25 @@
+     timing_raw[name] += timer.last
+ 
+ 
++
++def _resume_trace(default_local_dir, msg):
++    """Append a resume-path fact to a FILE.
++
++    Ray actor stdout routing has already fooled us twice tonight (the retrieval
++    server died silently; [Resume] never reached the run log). Landing these on
++    disk does not depend on where Ray decides to send stdout.
++    """
++    try:
++        import os as _os, time as _t
++        d = default_local_dir
++        if not _os.path.isabs(d):
++            d = _os.path.join(_os.getcwd(), d)
++        _os.makedirs(d, exist_ok=True)
++        with open(_os.path.join(d, "resume_trace.log"), "a") as fh:
++            fh.write(f"{_t.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
++    except Exception:
++        pass
++
+ class RayPPOTrainer:
+     """
+     Note that this trainer runs on the driver process on a single CPU/GPU node.
+@@ -686,18 +737,37 @@
+         # Log to each configured logger
+         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
+ 
+-    def _validate(self):
++    def _validate(self, skip_skill_update: bool = False):
++        # Train/val share the same retrieval_memory (including post-eviction state)
++        # so validation never reads an outdated bank while train has already updated it.
++        som_cfg = self.config.env.get("skills_only_memory") or {}
++        if self.config.env.get("use_skills_only_memory"):
++            erm = getattr(self.envs, "retrieval_memory", None)
++            venv = getattr(self, "val_envs", None)
++            if erm is not None and venv is not None and getattr(venv, "retrieval_memory", None) is not erm:
++                venv.retrieval_memory = erm
++            if som_cfg.get("skill_retrieval_service_url") and erm is not None:
++                self._sync_skills_to_retrieval_server(erm)
++
+         reward_tensor_lst = []
+         data_source_lst = []
+         tool_calling_list = []
++        val_turn_stats = []  # (task_family, success, n_turns) per episode -> val/episode_turns/*
+         traj_uid_list = []
+         success_rate_dict = {}
++        val_retrieved_list = []  # collect retrieved_memories per validation batch for logging
++        val_per_step_retrieved_list = []  # per-step retrieved skills per batch (when per_step_retrieval is True)
+ 
+         # Lists to collect samples for the table
++        # We'll collect full dialogue histories per trajectory instead of per step
+         sample_inputs = []
+         sample_outputs = []
+         sample_scores = []
+ 
++        # Per validation round: collect failed trajectories with refined_trajectory/query_texts
++        # and generate skills in one consolidated update.
++        all_failed_trajectories = []
++
+         for test_data in self.val_dataloader:
+             test_batch = DataProto.from_single_dict(test_data)
+ 
+@@ -708,11 +778,10 @@
+             if self.config.reward_model.enable and test_batch[0].non_tensor_batch["reward_model"]["style"] == "model":
+                 return {}
+ 
+-            # Store original inputs
++            # Store original inputs (initial prompts for each trajectory)
+             input_ids = test_batch.batch["input_ids"]
+             # TODO: Can we keep special tokens except for padding tokens?
+             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
+-            sample_inputs.extend(input_texts)
+ 
+             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
+             non_tensor_batch_keys_to_pop = ["raw_prompt_ids", "data_source"]
+@@ -753,20 +822,133 @@
+                                                     is_train=False,
+                                                     )
+             print('validation generation end')
++            self._write_d2skill_episode_ledger(test_output_gen_batch,
++                                               str(getattr(self.val_envs, "ledger_phase", "val_with_bank")), self.val_envs)
++            if self._injection_mode() == "per_skill":
++                self._process_per_skill_rollout(
++                    test_output_gen_batch,
++                    phase=str(getattr(self.val_envs, "ledger_phase", "val_with_bank")),
++                    envs=self.val_envs,
++                )
++            else:
++                self._process_control_arm_rollout(
++                    test_output_gen_batch,
++                    phase=str(getattr(self.val_envs, "ledger_phase", "val_with_bank")),
++                    envs=self.val_envs,
++                )
++            if hasattr(self.val_envs, "retrieved_memories") and self.val_envs.retrieved_memories is not None:
++                val_retrieved_list.append(deepcopy(self.val_envs.retrieved_memories))
++                val_per_step_retrieved_list.append(
++                    test_output_gen_batch.non_tensor_batch.get("per_step_retrieved_by_traj")
++                )
++            val_turn_stats.extend(self._val_episode_turn_stats(test_output_gen_batch, self.val_envs))
++            # Remove trajectory-level keys so val_reward_fn / data[i] do not index by row -> IndexError
++            if hasattr(test_output_gen_batch, "non_tensor_batch"):
++                test_output_gen_batch.non_tensor_batch.pop("per_step_retrieved_by_traj", None)
++                test_output_gen_batch.non_tensor_batch.pop("per_step_retrieved_for_record", None)
+             del test_batch
+             test_batch = test_output_gen_batch
+-            # Store generated outputs
++            
++            # Extract full multi-turn dialogue history by grouping by traj_uid
++            traj_uids = test_output_gen_batch.non_tensor_batch.get('traj_uid', [])
+             output_ids = test_output_gen_batch.batch["responses"]
+             output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
+-            sample_outputs.extend(output_texts)
++            
++            # Try to extract observations from input_ids if available
++            # For environment interactions, we want to show: Observation -> Action
++            input_ids_list = test_output_gen_batch.batch.get("input_ids", None)
++            observation_texts = []
++            if input_ids_list is not None:
++                # Decode input_ids to get observations (these contain the environment state)
++                for ids in input_ids_list:
++                    obs_text = self.tokenizer.decode(ids, skip_special_tokens=True)
++                    observation_texts.append(obs_text)
++            else:
++                # Fallback: use empty observations
++                observation_texts = [""] * len(output_texts)
++            
++            # Group outputs and observations by trajectory to form complete dialogue history
++            traj_to_turns = {}  # {traj_uid: [(obs, action), ...]}
++            for i, (uid, action) in enumerate(zip(traj_uids, output_texts)):
++                if uid not in traj_to_turns:
++                    traj_to_turns[uid] = []
++                obs = observation_texts[i] if i < len(observation_texts) else ""
++                traj_to_turns[uid].append((obs, action))
++            
++            # Build full dialogue history for each unique trajectory
++            # Format: "Initial: <prompt>\n\nTurn 1:\n  Observation: <obs1>\n  Action: <action1>\nTurn 2: ..."
++            unique_traj_uids = list(set(traj_uids))
++            # uid -> trajectory index (0-based order of first occurrence); traj_uid can be int or str (e.g. UUID)
++            uid_to_traj_idx = {}
++            for u in traj_uids:
++                if u not in uid_to_traj_idx:
++                    uid_to_traj_idx[u] = len(uid_to_traj_idx)
++            
++            # Map initial prompts to trajectories (by first-occurrence order so each trajectory gets its real initial prompt)
++            for idx, uid in enumerate(unique_traj_uids):
++                traj_idx = uid_to_traj_idx.get(uid, 0)
++                if input_texts and 0 <= traj_idx < len(input_texts):
++                    initial_prompt = input_texts[traj_idx]
++                else:
++                    initial_prompt = input_texts[0] if input_texts else "N/A"
++
++                # Build full dialogue with observations and actions
++                if uid in traj_to_turns:
++                    dialogue_parts = [f"Initial Prompt: {initial_prompt}\n"]
++                    for turn_idx, (obs, action) in enumerate(traj_to_turns[uid]):
++                        if obs.strip():  # If observation exists, show Observation -> Action
++                            dialogue_parts.append(f"Turn {turn_idx + 1}:")
++                            dialogue_parts.append(f"  Observation: {obs[:500]}...")  # Truncate long observations
++                            dialogue_parts.append(f"  Action: {action}")
++                        else:  # Fallback: just show action
++                            dialogue_parts.append(f"Turn {turn_idx + 1}: {action}")
++                    full_dialogue = "\n".join(dialogue_parts)
++                else:
++                    full_dialogue = f"Initial Prompt: {initial_prompt}\n(No responses)"
++                
++                sample_inputs.append(initial_prompt)  # Keep initial prompt for reference
++                sample_outputs.append(full_dialogue)  # Full dialogue history with observations
+ 
+             # test_batch = test_batch.union(test_output_gen_batch)
+ 
+             # evaluate using reward_function
+             result = self.val_reward_fn(test_batch, return_dict=True)
+             reward_tensor = result["reward_tensor"]
+-            scores = reward_tensor.sum(-1).cpu().tolist()
+-            sample_scores.extend(scores)
++            # reward_tensor: (num_steps,) or (num_steps, response_len); need one score per step for zip with traj_uids
++            if reward_tensor.dim() == 1:
++                scores = reward_tensor.cpu().tolist()
++            else:
++                scores = reward_tensor.sum(-1).cpu().tolist()
++            
++            # Map scores to unique trajectories (use last step's score per traj_uid = episode reward)
++            unique_traj_uids = list(set(traj_uids))
++            traj_to_score = {}
++            for uid, score in zip(traj_uids, scores):
++                traj_to_score[uid] = score  # overwrite so we keep the last step's reward (final episode score)
++            
++            # Add scores for each unique trajectory
++            for uid in unique_traj_uids:
++                sample_scores.append(traj_to_score.get(uid, 0.0))
++
++            # Collect failed trajectories from this batch (with refined_trajectory/query_texts)
++            # for a consolidated skill update at the end of this validation round.
++            n_steps = len(traj_uids)
++            input_per_step = []
++            for i in range(n_steps):
++                uid_i = traj_uids[i]
++                traj_idx = uid_to_traj_idx.get(uid_i, 0)
++                if input_texts and 0 <= traj_idx < len(input_texts):
++                    input_per_step.append(input_texts[traj_idx])
++                else:
++                    input_per_step.append(input_texts[0] if input_texts else "N/A")
++            scores_per_step = reward_tensor.cpu().tolist() if reward_tensor.dim() == 1 else reward_tensor.sum(-1).cpu().tolist()
++            _val_wsm = (None if self._injection_mode() == "per_skill"
++                        else test_batch.non_tensor_batch.get("with_skills_mask"))
++            failed_this_batch = self._collect_failed_trajectories(
++                input_per_step, output_texts, scores_per_step, batch=test_batch,
++                with_skills_mask=_val_wsm,
++            )
++            all_failed_trajectories.extend(failed_this_batch)
+ 
+             reward_tensor_lst.append(reward_tensor)
+             data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
+@@ -783,6 +965,13 @@
+                         assert test_batch.non_tensor_batch[k][0] == test_batch.non_tensor_batch[k][i], f'not all success_rate are the same, 0: {test_batch.non_tensor_batch[k][0]}, {i}: {test_batch.non_tensor_batch[k][i]}'
+ 
+         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
++        if val_retrieved_list:
++            self._record_retrieved_skills(
++                step=self.global_steps,
++                phase="validation",
++                memories_list=val_retrieved_list,
++                per_step_retrievals_list=val_per_step_retrieved_list if val_per_step_retrieved_list else None,
++            )
+ 
+         reward_tensor = torch.cat(reward_tensor_lst, dim=0).sum(-1).cpu()  # (batch_size,)
+         data_sources = np.concatenate(data_source_lst, axis=0)
+@@ -822,9 +1011,1979 @@
+ 
+         for k, v in success_rate.items():
+             metric_dict[f'val/{k}'] = v
++        metric_dict.update(self._val_turn_metrics(val_turn_stats))
++        self._last_val_episode_stats = list(val_turn_stats)
++        try:  # eval_log.jsonl fallback when a pass has no episode ledger
++            self._eval_pass_buffer = getattr(self, "_eval_pass_buffer", None) or []
++            self._eval_pass_buffer.append((str(getattr(self.val_envs, "ledger_phase", "val_with_bank")),
++                                           list(getattr(self.val_envs, "val_split_of_env", None) or []), list(val_turn_stats)))
++        except Exception:
++            pass
++
++        # Dynamic Skill Bank Update (validation side): write to both val/train retrieval_memory.
++        # If update_source is train/all, the train loop also runs _update_skills_from_training_data;
++        # similar failures may be summarized twice, but add_skills deduplicates by content.
++        if (not skip_skill_update) and self.config.env.get('skills_only_memory', {}).get('enable_dynamic_update', False):
++            update_source = self.config.env.get('skills_only_memory', {}).get('update_source', 'validation')
++            if update_source in ['validation', 'all'] and all_failed_trajectories:
++                self._update_skills_from_validation(
++                    sample_inputs=sample_inputs,
++                    sample_outputs=sample_outputs,
++                    sample_scores=sample_scores,
++                    success_rate=success_rate,
++                    failed_trajectories=all_failed_trajectories,
++                )
++
++        # Skill bank eviction aligned with test_freq (runs only when validation executes);
++        # single source of truth is envs.retrieval_memory.
++        if not skip_skill_update:
++            self._run_skill_eviction_after_validation()
++
++        return metric_dict
++
++    @staticmethod
++    def _val_episode_turn_stats(batch, envs):
++        """Per-episode (task_family, success, n_turns) from a validation rollout batch.
++        n_turns = number of rows of that trajectory in the step-expanded batch (the same
++        count the episode ledger stores as n_turns); success from success_per_traj; the
++        task family from the env manager's task text (ALFWorld rules), 'unknown' otherwise."""
++        nt = getattr(batch, "non_tensor_batch", None) or {}
++        ti = nt.get("traj_index"); sp = nt.get("success_per_traj")
++        if ti is None or sp is None:
++            return []
++        ti = np.asarray(ti).ravel().astype(np.int64); sp = np.asarray(sp).ravel()
++        if not len(ti):
++            return []
++        counts = np.bincount(ti, minlength=int(ti.max()) + 1)
++        first = {}
++        for r, g in enumerate(ti):
++            first.setdefault(int(g), r)
++        tasks = getattr(envs, "tasks", None) or []
++        try:
++            from agent_system.environments.task_family import task_family as _tf
++        except Exception:
++            _tf = None
++        out = []
++        for g, r in first.items():
++            fam = "unknown"
++            if _tf is not None and g < len(tasks):
++                try:
++                    fam = _tf(tasks[g], "alfworld") or "unknown"
++                except Exception:
++                    fam = "unknown"
++            out.append((str(fam), bool(float(sp[r]) > 0), int(counts[g]), int(g)))
++        return out
++
++    @staticmethod
++    def _val_turn_metrics(stats):
++        """val/episode_turns/{mean,success_mean,fail_mean,n} and per-family means.
++        'Turns' = environment interaction rounds per episode (what the paper reports as
++        mean steps); tool_call_count counts skill tool calls and is NOT this quantity."""
++        if not stats:
++            return {}
++        turns = np.array([t[2] for t in stats], dtype=float)
++        succ = np.array([t[1] for t in stats], dtype=bool)
++        m = {"val/episode_turns/mean": float(turns.mean()), "val/episode_turns/n": int(len(turns))}
++        if succ.any():
++            m["val/episode_turns/success_mean"] = float(turns[succ].mean())
++        if (~succ).any():
++            m["val/episode_turns/fail_mean"] = float(turns[~succ].mean())
++        fams = sorted(set(t[0] for t in stats))
++        for f in fams:
++            sel = np.array([t[0] == f for t in stats])
++            m[f"val/episode_turns/{f}/mean"] = float(turns[sel].mean())
++        return m
++
++    _FAMILY_TO_ENV_KEY = {"pick_and_place_simple": "pick_and_place"}
++
++    @classmethod
++    def _split_val_metrics(cls, metric_dict, stats, n_seen, prefix_seen="val/", prefix_unseen="val_unseen/"):
++        """v6-merged validation: the env set holds n_seen seen episodes followed by the unseen ones.
++        Recompute success_rate, <type>_success_rate (env key names) and episode_turns/* per split
++        from the per-episode stats (family, success, turns, index); the env's native whole-batch
++        keys are kept under val_all/ so nothing is lost."""
++        out = {}
++        for k, v in metric_dict.items():
++            out[("val_all/" + k[len("val/"):]) if k.startswith("val/") else k] = v
++        for pre, sel in ((prefix_seen, lambda g: g < n_seen), (prefix_unseen, lambda g: g >= n_seen)):
++            sub = [t for t in stats if sel(t[3])]
++            if not sub:
++                continue
++            succ = np.array([t[1] for t in sub], dtype=float)
++            out[pre + "success_rate"] = float(succ.mean())
++            out[pre + "n_episodes"] = int(len(sub))
++            for fam in sorted(set(t[0] for t in sub)):
++                key = cls._FAMILY_TO_ENV_KEY.get(fam, fam)
++                fs = np.array([t[1] for t in sub if t[0] == fam], dtype=float)
++                out[f"{pre}{key}_success_rate"] = float(fs.mean())
++            for k, v in cls._val_turn_metrics(sub).items():
++                out[pre + k[len("val/"):]] = v
++        return out
++
++    def _reseed_val_games(self) -> None:
++        """If management.val_fixed_games is on, rewind the validation environments so
++        this pass plays the same games as every other validation pass (with-bank,
++        scaffold-free, and all validation steps). No-op for envs without reseed()."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        if not bool(mgr.get("val_fixed_games", False)):
++            return
++        cover_all = bool(mgr.get("val_cover_all_games", False))
++        inner = getattr(getattr(self, "val_envs", None), "envs", None)
++        if inner is not None and hasattr(inner, "reseed"):
++            inner.reseed(cover_all_games=cover_all)
++            print(f"[FixedValGames] validation envs reseeded (step {self.global_steps}, cover_all_games={cover_all})")
++
++    def _validate_and_log(self):
++        """_validate_full() + one eval_log.jsonl row per pass (agent_system/memory/eval_log.py). Observation only."""
++        self._eval_pass_buffer = []
++        metric_dict = self._validate_full()
++        if bool(self.config.trainer.get("eval_log", True)):
++            try:
++                self._write_eval_log(metric_dict)
++            except Exception as e:
++                print(f"[EvalLog][ERROR] step {self.global_steps}: {e}")
++        return metric_dict
+ 
++    def _write_eval_log(self, metric_dict) -> None:
++        from agent_system.memory.eval_log import write_step_rows
++        fallback = {}
++        for phase, splits, stats in (getattr(self, "_eval_pass_buffer", None) or []):
++            for fam, ok, turns, g in stats:
++                ph = phase
++                if g < len(splits) and splits[g] == "unseen" and not ph.startswith("val_unseen_"):
++                    ph = "val_unseen_" + ph[len("val_"):]
++                fallback.setdefault(ph, []).append({"success": bool(ok), "n_turns": int(turns), "task_family": fam})
++        bank = None
++        rm = getattr(self.envs, "retrieval_memory", None)
++        if rm is not None and isinstance(getattr(rm, "skills", None), dict):
++            bank = {}
++            for pool in ("task_skills", "step_skills"):
++                sk = [x for x in (rm.skills.get(pool) or []) if isinstance(x, dict)]
++                bank[pool] = len(sk)
++                bank[pool + "_retrieved_once"] = sum(1 for x in sk if float(x.get("retrieval_count", 0) or 0) > 0)
++            for arch in ("deleted_skills", "deactivated_skills"):  # cumulative exits kept by the per-skill lifecycle
++                if isinstance(rm.skills.get(arch), list):
++                    bank[arch] = len(rm.skills[arch])
++        rows = write_step_rows(self._lifecycle_dir(), str(self.config.trainer.get("experiment_name", "")),
++                               str(self.config.env.get("env_name", "")).split("/")[0].lower() or "unknown",
++                               int(self.global_steps), fallback=fallback, metrics=metric_dict, bank=bank)
++        print(f"[EvalLog] step {self.global_steps}: {len(rows)} rows -> {os.path.join(self._lifecycle_dir(), 'eval_log.jsonl')}")
++
++    def _validate_full(self):
++        """Validation as up to four passes, all on the SAME games within a validation step:
++            val/                       seen split, bank injected (the D2Skill protocol; unchanged)
++            val_scaffold_free/         seen split, NO retrieval and NO injected skills (internalization)
++            val_unseen/                unseen split, bank injected
++            val_unseen_scaffold_free/  unseen split, no skills
++        Switches (all default to the v5 behaviour = first pass only):
++            management.scaffold_free_val_every_n  N>0: scaffold-free pass every N-th validation
++            env.alfworld.val_unseen               true: unseen passes (env built in make_envs)
++            management.val_unseen_every_n         unseen passes every N-th validation (default 1)
++            management.val_pair_passes            true: extra passes replay the games of the
++                                                  first pass (rewind_to), then the list-advancing
++                                                  protocol is restored; false: v5 behaviour (extra
++                                                  passes consume the next games).
++        Only the first pass may update the bank / trigger eviction; the others never do."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        every_n = int(mgr.get("scaffold_free_val_every_n", 0) or 0)
++        unseen_every = int(mgr.get("val_unseen_every_n", 1) or 1)
++        pair = bool(mgr.get("val_pair_passes", False))
++        # scaffold-free passes apply to every arm that has a skill bank (per-skill v4+
++        # and the group-A/B D2Skill baseline alike); control arms without a bank skip them.
++        per_skill = bool(self.config.env.get("use_skills_only_memory", False))
++        venv = getattr(self, "val_envs", None)
++        if venv is None:
++            return self._validate()
++        # k = number of with-bank validations already done on the seen set (step-0 counts).
++        # With val_before_train the validation batch index is exactly global_steps // test_freq
++        # (step 0 -> batch 0, step 5 -> batch 1, ...). After a crash/resume the process starts with
++        # no counter and freshly created val envs whose game lists begin at batch 0; realign both
++        # so the resumed run keeps validating on the same batches as an uninterrupted run (and as
++        # the other arms it is paired with).
++        def _inner(env_mgr):
++            return getattr(env_mgr, "envs", None)
++
++        test_freq = int(self.config.trainer.get("test_freq", 0) or 0)
++        if test_freq > 0 and bool(self.config.trainer.get("val_before_train", True)):
++            expected = int(self.global_steps) // test_freq
++            _cur = getattr(self, "_val_pass_index", None)
++            if _cur != expected and not (_cur is None and expected == 0):  # fresh start at step 0 needs nothing
++                for env_mgr in (venv, getattr(venv, "unseen", None)):
++                    inner = _inner(env_mgr) if env_mgr is not None else None
++                    if inner is not None and hasattr(inner, "rewind_to"):
++                        inner.rewind_to(expected)
++                print(f"[ValAlign] validation batch index set to {expected} (step {self.global_steps}, "
++                      f"was {getattr(self, '_val_pass_index', None)}); val envs rewound")
++                self._val_pass_index = expected
++        self._val_pass_index = getattr(self, "_val_pass_index", 0)
++        k = self._val_pass_index
++
++        def _pass(env_mgr, phase, no_skills, prefix, rewind_k):
++            """Run one validation pass on env_mgr; return its val/ metrics re-prefixed."""
++            saved = self.val_envs
++            self.val_envs = env_mgr
++            try:
++                env_mgr.ledger_global_step = self.global_steps
++                env_mgr.ledger_phase = phase
++                env_mgr.force_no_skills = bool(no_skills)
++                inner = _inner(env_mgr)
++                if rewind_k is not None and inner is not None and hasattr(inner, "rewind_to"):
++                    inner.rewind_to(rewind_k)
++                self._reseed_val_games()
++                m = self._validate(skip_skill_update=True)
++            finally:
++                env_mgr.force_no_skills = False
++                env_mgr.ledger_phase = "val_with_bank"
++                self.val_envs = saved
++            return {kk.replace("val/", prefix, 1): v for kk, v in m.items() if kk.startswith("val/")}
++
++        # ---- v6-merged validation: one env set = seen half + unseen half; two passes total ----
++        if getattr(venv, "val_split_of_env", None):
++            n_seen = int(getattr(venv, "n_seen", len(venv.val_split_of_env) // 2))
++            venv.ledger_global_step = self.global_steps
++            venv.ledger_phase = "val_with_bank"
++            venv.force_no_skills = False
++            self._reseed_val_games()
++            m1 = self._validate()
++            self._val_pass_index = k + 1
++            metric_dict = self._split_val_metrics(m1, getattr(self, "_last_val_episode_stats", []), n_seen, "val/", "val_unseen/")
++            if every_n > 0 and per_skill:
++                self._sf_val_count = getattr(self, "_sf_val_count", 0) + 1
++                if self._sf_val_count % every_n == 0:
++                    print(f"[ScaffoldFreeVal] merged seen+unseen without skills (step {self.global_steps}, paired={pair})")
++                    inner = _inner(venv)
++                    try:
++                        venv.force_no_skills = True
++                        venv.ledger_phase = "val_scaffold_free"
++                        if pair and inner is not None and hasattr(inner, "rewind_to"):
++                            inner.rewind_to(k)
++                        self._reseed_val_games()
++                        m2 = self._validate(skip_skill_update=True)
++                    finally:
++                        venv.force_no_skills = False
++                        venv.ledger_phase = "val_with_bank"
++                    m2s = self._split_val_metrics(m2, getattr(self, "_last_val_episode_stats", []), n_seen, "val_scaffold_free/", "val_unseen_scaffold_free/")
++                    metric_dict.update({kk: v for kk, v in m2s.items() if not kk.startswith("val_all/")})
++                    if pair and inner is not None and hasattr(inner, "rewind_to"):
++                        inner.rewind_to(k + 1)
++            return metric_dict
++
++        # ---- pass 1: seen, with bank (protocol unchanged; may update bank / evict) ----
++        venv.ledger_global_step = self.global_steps
++        venv.ledger_phase = "val_with_bank"
++        venv.force_no_skills = False
++        self._reseed_val_games()
++        metric_dict = self._validate()
++        self._val_pass_index = k + 1
++
++        # ---- pass 2: seen, scaffold-free ----
++        if every_n > 0 and per_skill:
++            self._sf_val_count = getattr(self, "_sf_val_count", 0) + 1
++            if self._sf_val_count % every_n == 0:
++                print(f"[ScaffoldFreeVal] seen split without skills (step {self.global_steps}, paired={pair})")
++                metric_dict.update(_pass(venv, "val_scaffold_free", True, "val_scaffold_free/", k if pair else None))
++                if pair and _inner(venv) is not None and hasattr(_inner(venv), "rewind_to"):
++                    _inner(venv).rewind_to(k + 1)   # restore the advancing protocol for the next step
++
++        # ---- passes 3/4: unseen split, with bank and scaffold-free ----
++        uenv = getattr(venv, "unseen", None)
++        if uenv is not None:
++            self._unseen_val_count = getattr(self, "_unseen_val_count", 0) + 1
++            if self._unseen_val_count % max(1, unseen_every) == 0:
++                # the unseen set has its own game lists; game index for this step = k as well
++                print(f"[UnseenVal] unseen split with bank (step {self.global_steps})")
++                metric_dict.update(_pass(uenv, "val_unseen_with_bank", False, "val_unseen/", k if pair else None))
++                if every_n > 0 and per_skill:
++                    print(f"[UnseenVal] unseen split without skills (step {self.global_steps}, paired={pair})")
++                    metric_dict.update(_pass(uenv, "val_unseen_scaffold_free", True, "val_unseen_scaffold_free/", k if pair else None))
++                if pair and _inner(uenv) is not None and hasattr(_inner(uenv), "rewind_to"):
++                    _inner(uenv).rewind_to(k + 1)
+         return metric_dict
+ 
++    def _run_skill_eviction_after_validation(self) -> None:
++        """
++        Run skill-pool eviction after each validation pass (aligned with test_freq)
++        using management config. Only self.envs.retrieval_memory is mutated; val_envs
++        is already aligned to the same instance at the start of _validate.
++        """
++        som = self.config.env.get("skills_only_memory") or {}
++        mgr = som.get("management") or {}
++        ev_on = mgr.get("eviction_enabled")
++        if isinstance(ev_on, str):
++            ev_on = ev_on.lower() in ("1", "true", "yes")
++        if not ev_on:
++            return
++        rm = getattr(self.envs, "retrieval_memory", None)
++        if rm is None or not hasattr(rm, "evict_excess_skills"):
++            return
++        max_t = mgr.get("eviction_max_task_skills")
++        max_s = mgr.get("eviction_max_step_skills")
++        if max_t is not None:
++            try:
++                max_t = int(max_t)
++                if max_t <= 0:
++                    max_t = None
++            except (TypeError, ValueError):
++                max_t = None
++        if max_s is not None:
++            try:
++                max_s = int(max_s)
++                if max_s <= 0:
++                    max_s = None
++            except (TypeError, ValueError):
++                max_s = None
++        if max_t is None and max_s is None:
++            return
++        try:
++            protect = int(mgr.get("eviction_protect_recent_steps") or 0)
++        except (TypeError, ValueError):
++            protect = 0
++        try:
++            score_c = float(mgr.get("eviction_score_c") if mgr.get("eviction_score_c") is not None else 1.0)
++            if score_c != score_c:  # nan
++                score_c = 1.0
++        except (TypeError, ValueError):
++            score_c = 1.0
++        try:
++            gstep = int(self.global_steps)
++        except (TypeError, ValueError):
++            gstep = 0
++        try:
++            result = rm.evict_excess_skills(
++                current_step=gstep,
++                max_task_skills=max_t,
++                max_step_skills=max_s,
++                protect_recent_steps=protect,
++                score_c=score_c,
++            )
++        except Exception as e:
++            print(f"[SkillEviction] Failed: {e}")
++            return
++        removed = result.get("removed") or []
++        warnings = result.get("warnings") or []
++        if not removed and not warnings:
++            return
++        save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++        try:
++            os.makedirs(save_dir, exist_ok=True)
++            audit_path = os.path.join(save_dir, f"evicted_skills_step{self.global_steps}.json")
++            with open(audit_path, "w", encoding="utf-8") as f:
++                json.dump(result, f, indent=2, ensure_ascii=False)
++            print(f"[SkillEviction] Wrote audit to {audit_path}")
++        except Exception as e:
++            print(f"[SkillEviction] Audit write failed: {e}")
++        self._append_skill_lifecycle_event("eviction", {"removed": removed, "warnings": warnings,
++                                                        "counts": {k: v for k, v in result.items() if k not in ("removed", "warnings")}})
++        if removed:
++            try:
++                bank_path = os.path.join(save_dir, f"skills_after_eviction_step{self.global_steps}.json")
++                rm.save_skills(bank_path)
++            except Exception as e:
++                print(f"[SkillEviction] save_skills failed: {e}")
++            self._sync_skills_to_retrieval_server(rm)
++        elif warnings:
++            print(f"[SkillEviction] No removals (see warnings in audit); skipping save_skills / server sync")
++
++    def _update_skills_from_validation(
++        self,
++        sample_inputs: list,
++        sample_outputs: list,
++        sample_scores: list,
++        success_rate: dict,
++        failed_trajectories: list = None,
++    ):
++        """
++        Update the skill bank from validation outcomes.
++
++        If failed_trajectories is provided (already collected per batch with
++        refined_trajectory/query_texts in this validation round), use it directly
++        and summarize each failed task before merging generated skills.
++        Otherwise use the fallback path: collect failures only when some task
++        success rate is below threshold.
++        """
++        update_config = self.config.env.skills_only_memory
++
++        if failed_trajectories is None:
++            threshold = update_config.get('update_threshold', 0.5)
++            needs_update = False
++            low_success_tasks = []
++            for task_key, rate in (success_rate or {}).items():
++                if not task_key or task_key == 'success_rate':
++                    continue
++                if rate < threshold:
++                    needs_update = True
++                    task_type = task_key.replace('_success_rate', '')
++                    if task_type:
++                        low_success_tasks.append(task_type)
++            if not needs_update:
++                print(f"[SkillUpdate] All task success rates above {threshold}, skipping update")
++                return
++            print(f"[SkillUpdate] Low success tasks: {low_success_tasks}, triggering skill update...")
++            # Fallback: no batch -> no with_skills_mask; baseline_ab_split filter not applied here
++            failed_trajectories = self._collect_failed_trajectories(
++                sample_inputs, sample_outputs, sample_scores
++            )
++        else:
++            print(f"[SkillUpdate] Using {len(failed_trajectories)} pre-collected failed trajectories (refined_trajectory/query_texts) for this val round")
++
++        if not failed_trajectories:
++            print("[SkillUpdate] No failed trajectories found")
++            return
++
++        # Initialize SkillUpdater (external API / Azure / local OpenAI-compatible service:
++        # see env.skills_only_memory.skill_llm_*).
++        if not hasattr(self, 'skill_updater'):
++            self.skill_updater = SkillUpdater(**skill_updater_kwargs_from_config(update_config))
++
++        # Get current skills
++        retrieval_memory = self.val_envs.retrieval_memory
++        if retrieval_memory is None:
++            print("[SkillUpdate] No retrieval_memory found in val_envs")
++            return
++
++        # Persist failed trajectories to disk (if enabled)
++        save_traj = update_config.get('update_save_traj', False)
++        save_dir = self.config.trainer.get('default_local_dir', './outputs')
++        if save_traj:
++            failed_traj_path = os.path.join(save_dir, f'failed_trajectories_step{self.global_steps}.json')
++            try:
++                import json
++                os.makedirs(save_dir, exist_ok=True)
++                
++                # Initialize SkillUpdater (if needed) so we can reuse its formatter
++                # with the same configuration as above.
++                if not hasattr(self, 'skill_updater'):
++                    self.skill_updater = SkillUpdater(**skill_updater_kwargs_from_config(update_config))
++
++                # Format trajectories to match the exact payload sent to the LLM.
++                formatted_trajectories = []
++                for traj in failed_trajectories:
++                    # Save only task / task_type / refined_trajectory, etc.
++                    # Skip original_trajectory and llm_prompt_section.
++                    formatted_traj = {
++                        'task': traj['task'],
++                        'task_type': traj['task_type'],
++                        'full_dialogue': traj.get('full_dialogue', False),
++                    }
++                    if 'refined_trajectory' in traj:
++                        formatted_traj['refined_trajectory'] = traj['refined_trajectory']  # AlfWorld refined format
++                    formatted_trajectories.append(formatted_traj)
++                
++                with open(failed_traj_path, 'w', encoding='utf-8') as f:
++                    json.dump(formatted_trajectories, f, indent=2, ensure_ascii=False)
++                print(f"[SkillUpdate] Saved {len(formatted_trajectories)} failed trajectories to {failed_traj_path}")
++            except Exception as e:
++                print(f"[SkillUpdate] Warning: Failed to save trajectories: {e}")
++                import traceback
++                traceback.print_exc()
++
++        # Analyze failures and generate new skills
++        print(
++            f"[SkillUpdate] Analyzing {len(failed_trajectories)} failed trajectories "
++            f"(model={self.skill_updater.model}, backend={self.skill_updater.api_type})..."
++        )
++        new_skills, llm_metadata = self.skill_updater.analyze_failures(
++            failed_trajectories=failed_trajectories,
++            current_skills=retrieval_memory.skills,
++            return_metadata=True,
++        )
++
++        # Save LLM call information whenever we ran skill update (so we can verify input/output even if save_traj=False)
++        save_dir = self.config.trainer.get('default_local_dir', './outputs')
++        try:
++            os.makedirs(save_dir, exist_ok=True)
++            llm_call_path = os.path.join(save_dir, f'llm_call_step{self.global_steps}.json')
++            prompts_sent_to_llm = llm_metadata.get('summarizer_queries', [])
++            llm_call_data = {
++                'step': self.global_steps,
++                'update_source': 'validation',
++                'prompts_sent_to_llm': prompts_sent_to_llm,
++                'raw_responses': llm_metadata.get('raw_responses', []),
++                'llm_metadata': llm_metadata,
++                'failed_trajectories_analyzed': len(failed_trajectories),
++                'new_skills_generated': len(new_skills),
++            }
++            with open(llm_call_path, 'w', encoding='utf-8') as f:
++                json.dump(llm_call_data, f, indent=2, ensure_ascii=False)
++            print(f"[SkillUpdate] Saved LLM call info (prompts + raw_responses) to {llm_call_path}")
++        except Exception as e:
++            print(f"[SkillUpdate] Warning: Failed to save LLM call info: {e}")
++        if save_traj:
++            try:
++                # Write summarizer query + error_turn back to failed_trajectories JSON.
++                summarizer_queries = llm_metadata.get('summarizer_queries', [])
++                error_turns = llm_metadata.get('error_turns', [])
++                if summarizer_queries or error_turns:
++                    failed_traj_path = os.path.join(save_dir, f'failed_trajectories_step{self.global_steps}.json')
++                    formatted_with_queries = []
++                    for i, traj in enumerate(failed_trajectories):
++                        ft = {'task': traj['task'], 'task_type': traj['task_type'], 'full_dialogue': traj.get('full_dialogue', False)}
++                        if 'refined_trajectory' in traj:
++                            ft['refined_trajectory'] = traj['refined_trajectory']
++                        for key in ('group_uid', 'group_success_rate', 'group_size', 'group_failed_count'):
++                            if key in traj:
++                                ft[key] = traj[key]
++                        ft['summarizer_query'] = summarizer_queries[i] if i < len(summarizer_queries) else None
++                        # ERROR_TURN: N (used for memory persistence)
++                        ft['error_turn'] = error_turns[i] if i < len(error_turns) else None
++                        formatted_with_queries.append(ft)
++                    with open(failed_traj_path, 'w', encoding='utf-8') as f:
++                        json.dump(formatted_with_queries, f, indent=2, ensure_ascii=False)
++                    print(f"[SkillUpdate] Appended summarizer_query and error_turn to {failed_traj_path}")
++            except Exception as e:
++                print(f"[SkillUpdate] Warning: Failed to save LLM call info: {e}")
++
++        mode = llm_metadata.get('mode', '')
++        is_task_step_mode = mode in ('task_only', 'step_only', 'task_step')
++        task_skills = llm_metadata.get('task_skills', []) if is_task_step_mode else []
++        if new_skills and mode in ('step_only', 'task_step'):
++            _cs = int(self.global_steps)
++            added = retrieval_memory.add_skills(new_skills, category='step', created_at_step=_cs)
++            print(f"[SkillUpdate] Added {added} step_skills to val_envs")
++            if hasattr(self, 'envs') and hasattr(self.envs, 'retrieval_memory') and self.envs.retrieval_memory:
++                self.envs.retrieval_memory.add_skills(new_skills, category='step', created_at_step=_cs)
++        elif new_skills:
++            print("[SkillUpdate] Ignoring new_skills (only task/step categories supported)")
++        else:
++            print("[SkillUpdate] No new step_skills generated")
++        if task_skills and mode in ('task_only', 'task_step'):
++            _cs = int(self.global_steps)
++            added_task = retrieval_memory.add_skills(task_skills, category='task', created_at_step=_cs)
++            print(f"[SkillUpdate] Added {added_task} task_skills to val_envs")
++            if hasattr(self, 'envs') and self.envs.retrieval_memory:
++                self.envs.retrieval_memory.add_skills(task_skills, category='task', created_at_step=_cs)
++        if new_skills or task_skills:
++            save_path = os.path.join(save_dir, f'updated_skills_step{self.global_steps}.json')
++            retrieval_memory.save_skills(save_path)
++            self._sync_skills_to_retrieval_server(retrieval_memory)
++
++    def _sync_skills_to_retrieval_server(self, retrieval_memory) -> None:
++        """If using skill_retrieval_service_url, push current skills to the server so it sees dynamic updates."""
++        som_cfg = self.config.env.get("skills_only_memory", {})
++        url = som_cfg.get("skill_retrieval_service_url")
++        skills = getattr(retrieval_memory, "skills", None)
++        if not url or not skills:
++            return
++        # Do not push empty skills so we don't overwrite a server that was started with --skills_json_path
++        n = len(skills.get("task_skills", [])) + len(skills.get("step_skills", []))
++        if n == 0:
++            return
++        urls = [url] if isinstance(url, str) else list(url)
++        if not urls:
++            return
++        base = str(urls[0]).strip().rstrip("/")
++        if "/retrieve_batch" in base:
++            base = base.split("/retrieve_batch")[0].rstrip("/")
++        reload_url = f"{base}/reload_skills"
++        try:
++            import requests
++            r = requests.post(reload_url, json={"skills": skills}, timeout=30)
++            r.raise_for_status()
++            total = r.json().get("total_skills", "?")
++            print(f"[SkillUpdate] Synced skills to retrieval server ({total} skills)")
++        except Exception as e:
++            print(f"[SkillUpdate] Warning: Failed to sync skills to server: {e}")
++
++    @staticmethod
++    def _json_safe_for_retrieved_skills(obj):
++        """Recursively convert numpy / non-JSON types so json.dump never fails mid-stream."""
++        if obj is None:
++            return None
++        if isinstance(obj, dict):
++            return {str(k): RayPPOTrainer._json_safe_for_retrieved_skills(v) for k, v in obj.items()}
++        if isinstance(obj, (list, tuple)):
++            return [RayPPOTrainer._json_safe_for_retrieved_skills(x) for x in obj]
++        if isinstance(obj, np.ndarray):
++            return RayPPOTrainer._json_safe_for_retrieved_skills(obj.tolist())
++        if isinstance(obj, (np.integer, np.int64, np.int32)):
++            return int(obj)
++        if isinstance(obj, (np.floating, np.float64, np.float32)):
++            return float(obj)
++        if isinstance(obj, np.bool_):
++            return bool(obj)
++        if isinstance(obj, (str, int, float, bool)):
++            return obj
++        return str(obj)
++
++    @staticmethod
++    def _align_per_step_to_envs(per_step_data, traj_index_arr, n_envs: int):
++        """
++        per_step_retrieved_by_traj may be row-expanded (len >> n_envs). Align to one entry per parallel env.
++        Each entry must be the full list of step snapshots for that trajectory (so per_step_skills can store all steps).
++        """
++        if per_step_data is None or n_envs <= 0:
++            return None
++        arr = np.asarray(per_step_data, dtype=object)
++        # If this was previously stored as a 2D object array (n_traj, n_steps)
++        # (which happens when all trajectories have equal step count), collapse it
++        # back to one list per trajectory.
++        if arr.ndim == 2 and arr.size > 0:
++            _rows, _cols = arr.shape[0], arr.shape[1]
++            _flat = np.empty(_rows, dtype=object)
++            for _ri in range(_rows):
++                _flat[_ri] = [arr[_ri, _cj] for _cj in range(_cols)]
++            arr = _flat
++        else:
++            arr = arr.ravel()
++        if len(arr) == n_envs:
++            # trajectory-level: each arr[i] is already the full list of steps for traj i
++            return [arr[i] if isinstance(arr[i], list) else [arr[i]] for i in range(n_envs)]
++        if traj_index_arr is None:
++            return [arr[i] if i < len(arr) else [] for i in range(n_envs)]
++        ti = np.asarray(traj_index_arr).ravel().astype(np.int64)
++        if len(ti) != len(arr):
++            return [arr[i] if i < len(arr) else [] for i in range(n_envs)]
++        n_traj = int(np.max(ti)) + 1 if ti.size else 0
++        first_row = []
++        for t in range(n_traj):
++            idxs = np.where(ti == t)[0]
++            if len(idxs):
++                first_row.append(int(idxs[0]))
++            else:
++                first_row.append(0)
++        # One entry per trajectory: take the full list from the first row of each traj (all rows of same traj share that list)
++        if n_envs == n_traj:
++            out = []
++            for t in range(n_traj):
++                if first_row[t] < len(arr):
++                    val = arr[first_row[t]]
++                    out.append(val if isinstance(val, list) else [val])
++                else:
++                    out.append([])
++            return out
++        out = []
++        for i in range(n_envs):
++            if i < len(first_row) and first_row[i] < len(arr):
++                val = arr[first_row[i]]
++                out.append(val if isinstance(val, list) else [val])
++            elif i < len(arr):
++                val = arr[i]
++                out.append(val if isinstance(val, list) else [val])
++            else:
++                out.append([])
++        return out
++
++    # ------------------------------------------------------------------ #
++    # Observation-only lifecycle logging (env.skills_only_memory.lifecycle_logging=True).
++    # For D2Skill-style (group_ab) arms run from this tree; per_skill arms already have episode_ledger/ and
++    # lifecycle_events.jsonl. Never changes the method: every hook is wrapped so a logging failure cannot stop training.
++    #   skill_lifecycle_events.jsonl : one line per event (admission / eviction) with the skills involved
++    #   skill_bank_snapshots/        : the whole bank after every training step (utilities, counts)
++    #   episode_ledger_d2skill/      : one line per episode (train, val_with_bank, val_scaffold_free):
++    #                                  task, with_skills flag, success, turns, skills shown at every turn
++    # ------------------------------------------------------------------ #
++    def _lifecycle_logging_on(self) -> bool:
++        try:
++            return bool((self.config.env.get("skills_only_memory") or {}).get("lifecycle_logging", False))
++        except Exception:
++            return False
++
++    def _lifecycle_dir(self, sub: str = "") -> str:
++        d = self.config.trainer.get("default_local_dir", "./outputs")
++        d = os.path.join(d, sub) if sub else d
++        os.makedirs(d, exist_ok=True)
++        return d
++
++    @staticmethod
++    def _bank_ids(rm) -> dict:
++        out = {}
++        for pool in ("task_skills", "step_skills"):
++            out[pool] = {sk.get("skill_id"): sk for sk in (getattr(rm, "skills", {}) or {}).get(pool, []) if sk.get("skill_id")}
++        return out
++
++    def _append_skill_lifecycle_event(self, kind: str, payload: dict) -> None:
++        if not self._lifecycle_logging_on():
++            return
++        try:
++            rec = {"step": int(self.global_steps), "kind": str(kind)}
++            rec.update(payload or {})
++            with open(os.path.join(self._lifecycle_dir(), "skill_lifecycle_events.jsonl"), "a", encoding="utf-8") as f:
++                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
++        except Exception as e:
++            print(f"[LifecycleLog] event write failed: {e}")
++
++    def _log_admission_event(self, rm, before: dict, step_candidates, task_candidates, source: str) -> None:
++        if not self._lifecycle_logging_on() or rm is None:
++            return
++        try:
++            after = self._bank_ids(rm)
++            def _new(pool):
++                return [{"skill_id": k, "title": v.get("title", ""), "principle": v.get("principle", ""),
++                         "when_to_apply": v.get("when_to_apply", ""), "retrieval_obs": (v.get("retrieval_obs") or "")[:300]}
++                        for k, v in after[pool].items() if k not in before.get(pool, {})]
++            add_s, add_t = _new("step_skills"), _new("task_skills")
++            self._append_skill_lifecycle_event("admission", {
++                "source": source,
++                "step_candidates": [str(c.get("title", "")) for c in (step_candidates or []) if isinstance(c, dict)],
++                "task_candidates": [str(c.get("title", "")) for c in (task_candidates or []) if isinstance(c, dict)],
++                "added_step": add_s, "added_task": add_t,
++                "skipped_step": max(0, len(step_candidates or []) - len(add_s)),
++                "skipped_task": max(0, len(task_candidates or []) - len(add_t)),
++                "pool_sizes": {k: len(v) for k, v in after.items()},
++            })
++        except Exception as e:
++            print(f"[LifecycleLog] admission event failed: {e}")
++
++    def _save_bank_snapshot(self) -> None:
++        if not self._lifecycle_logging_on():
++            return
++        try:
++            rm = getattr(self.envs, "retrieval_memory", None)
++            if rm is not None and hasattr(rm, "save_skills"):
++                rm.save_skills(os.path.join(self._lifecycle_dir("skill_bank_snapshots"), f"bank_step{int(self.global_steps)}.json"))
++        except Exception as e:
++            print(f"[LifecycleLog] bank snapshot failed: {e}")
++
++    def _write_d2skill_episode_ledger(self, batch, phase: str, envs) -> None:
++        if not self._lifecycle_logging_on():
++            return
++        try:
++            nt = getattr(batch, "non_tensor_batch", None) or {}
++            ti = nt.get("traj_index"); sp = nt.get("success_per_traj")
++            if ti is None or sp is None:
++                return
++            ti = np.asarray(ti).ravel().astype(np.int64); sp = np.asarray(sp).ravel()
++            wsm = nt.get("with_skills_mask"); wsm = None if wsm is None else np.asarray(wsm).ravel()
++            per_traj = nt.get("per_step_retrieved_for_record")
++            per_row = nt.get("per_step_retrieved_by_traj")
++            counts = np.bincount(ti, minlength=int(ti.max()) + 1)
++            first = {}
++            for r, g in enumerate(ti):
++                first.setdefault(int(g), r)
++            tasks = list(getattr(envs, "tasks", None) or [])
++            ids = list(getattr(envs, "_last_task_ids", None) or [])
++            gn = int(getattr(getattr(envs, "envs", None), "group_n", 1) or 1)
++            splits = list(getattr(envs, "val_split_of_env", None) or []) if str(phase).startswith("val") else []
++            def _rows(entry):
++                out = []
++                for st in (entry or []):
++                    if not isinstance(st, dict):
++                        continue
++                    out.append({"step": st.get("step"),
++                                "task_skills": [x.get("skill_id") or x.get("title") for x in st.get("task_skills", [])],
++                                "step_skills": [x.get("skill_id") or x.get("title") for x in st.get("step_skills", [])]})
++                return out
++            path = os.path.join(self._lifecycle_dir("episode_ledger_d2skill"), f"{phase}_step{int(self.global_steps)}.jsonl")
++            with open(path, "a", encoding="utf-8") as f:
++                for g, r in sorted(first.items()):
++                    entry = None
++                    if per_traj is not None and g < len(per_traj):
++                        entry = per_traj[g]
++                    elif per_row is not None and r < len(per_row):
++                        entry = per_row[r]
++                    rec = {"global_step": int(self.global_steps), "phase": phase, "env_index": int(g), "group": int(g // max(1, gn)),
++                           "task": tasks[g] if g < len(tasks) else None,
++                           "task_id": ids[g // max(1, gn)] if ids and (g // max(1, gn)) < len(ids) else None,
++                           "with_skills": (bool(wsm[r]) if wsm is not None and r < len(wsm) else (phase != "val_scaffold_free")),
++                           "success": bool(float(sp[r]) > 0), "n_turns": int(counts[g]),
++                           "skills_by_turn": _rows(entry)}
++                    if splits and g < len(splits):  # merged validation: seen half then unseen half
++                        rec["val_split"] = splits[g]
++                    f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
++        except Exception as e:
++            print(f"[LifecycleLog] episode ledger failed ({phase}): {e}")
++
++    def _record_retrieved_skills(
++        self,
++        step: int,
++        phase: str,
++        memories_list: list,
++        per_step_retrievals_list: list | None = None,
++        traj_index_for_record: list | None = None,
++    ) -> None:
++        """
++        Record which skills were retrieved at this step (train or validation).
++        Writes one JSON file per step under default_local_dir.
++        Only task_skills and step_skills are recorded (no general_skills / task_specific_skills / task_type).
++        memories_list: list of per-batch retrieved_memories; each element is a list of
++          per-sample dicts with task_skills, step_skills, query_text.
++        per_step_retrievals_list: optional; per-env per_step_skills (aligned to memories length).
++        traj_index_for_record: optional; row-level traj_index for aligning row-expanded per_step to envs.
++        """
++        som_cfg = self.config.env.get("skills_only_memory", {})
++        if not som_cfg.get("record_retrieved_skills", True):
++            return
++        if not memories_list or not any(memories_list):
++            return
++        save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++        try:
++            os.makedirs(save_dir, exist_ok=True)
++        except Exception:
++            return
++        records = []
++        for batch_idx, memories in enumerate(memories_list):
++            if not memories:
++                continue
++            raw_per_step = (
++                per_step_retrievals_list[batch_idx]
++                if per_step_retrievals_list and batch_idx < len(per_step_retrievals_list)
++                else None
++            )
++            ti_batch = (
++                traj_index_for_record[batch_idx]
++                if traj_index_for_record and batch_idx < len(traj_index_for_record)
++                else None
++            )
++            per_step_for_batch = self._align_per_step_to_envs(raw_per_step, ti_batch, len(memories))
++            samples = []
++
++            def task_step_skill_row(s):
++                inp = (s.get("retrieval_obs") or "").strip() or ". ".join(
++                    p for p in [s.get("title", ""), s.get("principle", ""), s.get("when_to_apply", "")] if p and str(p).strip()
++                ).strip(". ")
++                row = {"title": s.get("title", ""), "input_to_retrieval": inp, "similarity": s.get("similarity")}
++                if "utility" in s:
++                    row["utility"] = s.get("utility")
++                if "ucb" in s:
++                    row["ucb"] = s.get("ucb")
++                if "retrieval_score" in s:
++                    row["retrieval_score"] = s.get("retrieval_score")
++                return row
++
++            for i, mem in enumerate(memories):
++                sample = {
++                    "sample_idx": i,
++                    "query_text": mem.get("query_text", ""),
++                    "task_skills": [task_step_skill_row(s) for s in mem.get("task_skills", [])],
++                    "step_skills": [task_step_skill_row(s) for s in mem.get("step_skills", [])],
++                }
++                if per_step_for_batch is not None and i < len(per_step_for_batch):
++                    val = per_step_for_batch[i]
++                    # per_step_skills must be a list of all steps for this trajectory (array in JSON)
++                    if not isinstance(val, list):
++                        val = [val] if val is not None else []
++                    sample["per_step_skills"] = self._json_safe_for_retrieved_skills(val)
++                samples.append(sample)
++            records.append({"batch_idx": batch_idx, "samples": samples})
++        out = {
++            "step": step,
++            "phase": phase,
++            "num_batches": len(records),
++            "per_step_retrieval": (som_cfg.get("skill_gen_mode") or "task_step") in ("step_only", "task_step"),
++            "retrievals": records,
++        }
++        out = self._json_safe_for_retrieved_skills(out)
++        filename = f"retrieved_skills_{phase}_step{step}.json"
++        path = os.path.join(save_dir, filename)
++        import tempfile
++
++        try:
++            fd, tmp_path = tempfile.mkstemp(dir=save_dir, suffix=".json.tmp", text=True)
++            try:
++                with os.fdopen(fd, "w", encoding="utf-8") as f:
++                    json.dump(out, f, indent=2, ensure_ascii=False)
++                os.replace(tmp_path, path)
++            except BaseException:
++                try:
++                    os.unlink(tmp_path)
++                except OSError:
++                    pass
++                raise
++            print(f"[RetrievedSkills] Recorded {len(records)} batch(es) to {path}")
++        except Exception as e:
++            print(f"[RetrievedSkills] Failed to write {path}: {e}")
++
++    def _injection_mode(self) -> str:
++        """'group_ab' (D2Skill original) or 'per_skill' (TrackRL estimator swap)."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        return str(mgr.get("injection_mode", "group_ab"))
++
++    def _lifecycle_v2_cfg(self) -> dict:
++        """v2 lifecycle config block; {} when disabled. Keys: bank_cap, stall_limit
++        plus any run_lifecycle_v2 kwarg overrides under management.lifecycle_params."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        if not mgr.get("lifecycle_v2_enabled", False):
++            return {}
++        params = dict(mgr.get("lifecycle_params", {}) or {})
++        params["bank_cap"] = int(mgr.get("bank_cap", 32))
++        params["stall_limit"] = int(mgr.get("stall_limit", 5))
++        return params
++
++    def _lifecycle_v4_cfg(self) -> dict:
++        """v4 lifecycle config block; {} when disabled."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        if not mgr.get("lifecycle_v4_enabled", False):
++            return {}
++        return {
++            "bank_cap": int(mgr.get("bank_cap", 300)),
++            "evict_eta": float(mgr.get("evict_eta", 0.05)),
++            "evict_protect_steps": int(mgr.get("evict_protect_steps", 10)),
++            "dedup_threshold": float(mgr.get("dedup_threshold", 0.92)),
++            "dedup_include_deleted": bool(mgr.get("dedup_include_deleted", True)),
++            "params": dict(mgr.get("lifecycle_v4_params", {}) or {}),
++        }
++
++    def _lifecycle_v5_cfg(self) -> dict:
++        """v5 lifecycle config block; {} when disabled.
++        When enabled it takes precedence over lifecycle_v4 for exits and eviction."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        if not mgr.get("lifecycle_v5_enabled", False):
++            return {}
++        return {
++            "bank_cap": int(mgr.get("bank_cap", 300)),
++            "e_min": float(mgr.get("evidence_min_groups", 10)),
++            "del_se_mult": float(mgr.get("delete_se_mult", 2.0)),
++            "deact_thresh": float(mgr.get("deact_mastery_thresh", 0.7)),
++            "deact_max_utility": float(mgr.get("deact_max_utility_v5", 0.0)),
++            "family_mode": str(mgr.get("task_family_mode", "none")),
++        }
++
++    def _lifecycle_v6_cfg(self) -> dict:
++        """v6 lifecycle config block; {} when disabled.
++        When enabled it takes precedence over v5/v4 for exits, eviction and admission caps."""
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        if not mgr.get("lifecycle_v6_enabled", False):
++            return {}
++        return {
++            "bank_cap": int(mgr.get("bank_cap", 300)),
++            "e_min": float(mgr.get("evidence_min_groups", 10)),
++            "del_se_mult": float(mgr.get("delete_se_mult", 2.0)),
++            "deact_floor_min": float(mgr.get("deact_floor_min", 0.5)),
++            "deact_max_utility": float(mgr.get("deact_max_utility_v5", 0.0)),
++            "family_mode": str(mgr.get("task_family_mode", "none")),
++            "max_task_admit": int(mgr.get("max_task_admissions_per_step", 2)),
++            "max_step_admit": int(mgr.get("max_step_admissions_per_step", 5)),
++            "dedup_deleted_scope": str(mgr.get("dedup_deleted_scope", "harmful")),
++            # v6.2: the task cap does not apply to candidates whose family has fewer than this
++            # many active task skills (0 = off, plain v6 cap)
++            "task_cap_family_min": int(mgr.get("task_admit_cap_family_min", 0) or 0),
++            # v6.2 option C: a task candidate bypasses the cap when its source task was offered
++            # fewer than top_k_task task skills this step (unmet retrieval demand)
++            "task_demand_exempt": bool(mgr.get("task_admit_demand_exempt", False)),
++            # exempt when the source task was offered fewer than N task skills; 0 = top_k_task
++            # ("slots not filled"), 1 = only tasks that retrieval could not serve at all
++            "task_demand_below": int(mgr.get("task_admit_demand_below", 0) or 0),
++            # v6.3 option: second capacity tier = least-evaluable skills (see evict_v6)
++            "evict_unevaluable": bool(mgr.get("evict_unevaluable_tier", False)),
++        }
++
++    def _append_lifecycle_events(self, kind: str, payload) -> None:
++        """One JSONL line per lifecycle/admission event batch, for the
++        skill-semantics reports (what was admitted/annealed/deactivated/deleted)."""
++        try:
++            import json as _json
++            save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++            os.makedirs(save_dir, exist_ok=True)
++            with open(os.path.join(save_dir, "lifecycle_events.jsonl"), "a") as f:
++                f.write(_json.dumps({"step": int(self.global_steps), "kind": kind,
++                                     "events": payload}, ensure_ascii=False, default=str) + "\n")
++        except Exception as e:
++            print(f"[LifecycleV2] event log write failed: {e}")
++
++    def _mirror_bank_to_val(self, retrieval_memory) -> None:
++        """Make the validation envs' bank an exact copy of the training bank
++        (v2: deletions/deactivations must reach validation too, not only adds)."""
++        if not (hasattr(self, "val_envs") and getattr(self.val_envs, "retrieval_memory", None)):
++            return
++        vrm = self.val_envs.retrieval_memory
++        if vrm is retrieval_memory:
++            return  # validation shares the training bank object; nothing to mirror
++        import copy as _copy
++        vrm.skills = _copy.deepcopy(retrieval_memory.skills)
++        if hasattr(vrm, "_task_skill_embeddings_cache"):
++            vrm._task_skill_embeddings_cache = None
++        if hasattr(vrm, "_step_skill_embeddings_cache"):
++            vrm._step_skill_embeddings_cache = None
++
++    def _join_outcomes_into_records(self, batch, records) -> None:
++        """Attach success / n_turns from the rollout batch to per-episode records."""
++        nt = getattr(batch, "non_tensor_batch", None) or {}
++        traj_index_arr = nt.get("traj_index")
++        success_per_traj = nt.get("success_per_traj")
++        if traj_index_arr is None or success_per_traj is None:
++            return
++        ti = np.asarray(traj_index_arr).ravel().astype(np.int64)
++        sp = np.asarray(success_per_traj).ravel()
++        if not len(ti):
++            return
++        n_traj = int(np.max(ti)) + 1
++        counts = np.bincount(ti, minlength=n_traj)
++        first_row: Dict[int, int] = {}
++        for r_i in range(len(ti)):
++            g = int(ti[r_i])
++            if g not in first_row:
++                first_row[g] = r_i
++        for g, rec in enumerate(records):
++            if g in first_row:
++                rec["success"] = bool(float(sp[first_row[g]]) > 0)
++                rec["n_turns"] = int(counts[g])
++
++    def _write_episode_ledger(self, records, phase: str) -> None:
++        """Append one JSONL line per episode under default_local_dir/episode_ledger."""
++        save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++        led_dir = os.path.join(save_dir, "episode_ledger")
++        try:
++            import json as _json
++            os.makedirs(led_dir, exist_ok=True)
++            path = os.path.join(led_dir, f"{phase}_step{self.global_steps}.jsonl")
++            with open(path, "a") as f:
++                for rec in records:
++                    f.write(_json.dumps(rec, ensure_ascii=False, default=str) + "\n")
++            print(f"[Ledger] {len(records)} episodes -> {path}")
++        except Exception as e:
++            print(f"[Ledger] write failed: {e}")
++
++    def _process_control_arm_rollout(self, batch, phase: str = "train", envs=None) -> None:
++        """Ledger for arms without per-skill injection (pure GRPO, template-only).
++
++        Writes the same shape minus the skill fields, so control episodes can be
++        paired with the skill arm's episodes step by step.
++        """
++        envs = envs if envs is not None else self.envs
++        if getattr(envs, "_psi", None) is not None:
++            return  # skill arm: handled by _process_per_skill_rollout
++        records = getattr(envs, "_base_records", None)
++        if not records:
++            return
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        if not mgr.get("ledger_enabled", True):
++            envs._base_records = None
++            return
++        self._join_outcomes_into_records(batch, records)
++        self._write_episode_ledger(records, phase)
++        envs._base_records = None
++
++    def _process_per_skill_rollout(self, batch, phase: str = "train", envs=None) -> None:
++        """
++        Per-skill injection mode. After a rollout:
++        1) join the env manager's per-episode coin records with outcomes
++           (success, number of turns) from the batch;
++        2) append them to the episode ledger (JSONL, one line per episode, one
++           file per step+phase under default_local_dir/episode_ledger/) — every
++           later analysis works from this ledger offline;
++        3) for training rollouts only, update the per-skill two-arm counters and
++           utility (= on-arm minus off-arm success rate) in the skill bank.
++        """
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        mgr = som_cfg.get("management", {}) or {}
++        envs = envs if envs is not None else self.envs
++        psi = getattr(envs, "_psi", None)
++        if psi is None or not psi.records:
++            return
++        records = psi.records
++        if str(phase) == "train":
++            # option C: how many task skills each task was offered this step (consumed at admission)
++            try:
++                from agent_system.memory.admission_demand import task_offered_map as _tom
++                self._train_task_offered = _tom(records)
++            except Exception:
++                self._train_task_offered = {}
++        nt = getattr(batch, "non_tensor_batch", None) or {}
++        traj_index_arr = nt.get("traj_index")
++        success_per_traj = nt.get("success_per_traj")
++        if traj_index_arr is not None and success_per_traj is not None:
++            ti = np.asarray(traj_index_arr).ravel().astype(np.int64)
++            sp = np.asarray(success_per_traj).ravel()
++            if len(ti):
++                n_traj = int(np.max(ti)) + 1
++                counts = np.bincount(ti, minlength=n_traj)
++                first_row: Dict[int, int] = {}
++                for r_i in range(len(ti)):
++                    g = int(ti[r_i])
++                    if g not in first_row:
++                        first_row[g] = r_i
++                for g, rec in enumerate(records):
++                    if g in first_row:
++                        rec["success"] = bool(float(sp[first_row[g]]) > 0)
++                        rec["n_turns"] = int(counts[g])
++        if mgr.get("ledger_enabled", True):
++            save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++            led_dir = os.path.join(save_dir, "episode_ledger")
++            try:
++                import json as _json
++                os.makedirs(led_dir, exist_ok=True)
++                path = os.path.join(led_dir, f"{phase}_step{self.global_steps}.jsonl")
++                with open(path, "a") as f:
++                    for rec in records:
++                        f.write(_json.dumps(rec, ensure_ascii=False, default=str) + "\n")
++                print(f"[PerSkill] ledger: {len(records)} episodes -> {path}")
++            except Exception as e:
++                print(f"[PerSkill] ledger write failed: {e}")
++        if phase == "train":
++            rm = getattr(self.envs, "retrieval_memory", None)
++            within_group = str(mgr.get("utility_estimator", "two_arm")) == "within_group"
++            if rm is not None and hasattr(rm, "update_two_arm_from_records"):
++                gamma = float(mgr.get("arm_discount_gamma", 0.98))
++                n = rm.update_two_arm_from_records(records, self.global_steps, gamma,
++                                                   set_utility=not within_group)
++                print(f"[PerSkill] two-arm counters: {n} arm increments from {len(records)} episodes (gamma={gamma})")
++                if within_group and hasattr(rm, "update_within_group_from_records"):
++                    ug = float(mgr.get("utility_gamma", 0.98))
++                    wg = rm.update_within_group_from_records(records, ug)
++                    # group outcome counts (2026-09-20): distinguish "no success at all" from "successes only in
++                    # all-success groups" — both give zero GRPO advantage but mean different things
++                    try:
++                        _g = {}
++                        for _r in records:
++                            if _r.get("success") is None:
++                                continue
++                            _g.setdefault(_r.get("group"), []).append(bool(_r.get("success")))
++                        wg["n_episodes"] = int(sum(len(v) for v in _g.values()))
++                        wg["n_success"] = int(sum(sum(v) for v in _g.values()))
++                        wg["n_groups"] = int(len(_g))
++                        wg["n_groups_mixed"] = int(sum(1 for v in _g.values() if 0 < sum(v) < len(v)))
++                        wg["n_groups_all_success"] = int(sum(1 for v in _g.values() if v and sum(v) == len(v)))
++                        wg["n_groups_all_fail"] = int(sum(1 for v in _g.values() if v and sum(v) == 0))
++                        print(f"[WithinGroup] step {self.global_steps}: groups={wg['n_groups']} mixed={wg['n_groups_mixed']} "
++                              f"all_success={wg['n_groups_all_success']} all_fail={wg['n_groups_all_fail']} successes={wg['n_success']}/{wg['n_episodes']}")
++                    except Exception as _e:
++                        print(f"[WithinGroup] group counts failed: {_e}")
++                    print(f"[WithinGroup] step {self.global_steps}: {wg['skill_group_updates']} (skill, group) updates; "
++                          f"step pool utility={wg['step_pool_utility']:+.4f} se={wg['step_pool_se']} G={wg['step_pool_G']:.1f}; "
++                          f"task pool utility={wg.get('task_pool_utility', 0.0):+.4f} se={wg.get('task_pool_se')} G={wg.get('task_pool_G', 0.0):.1f}")
++                    self._append_lifecycle_events("within_group", wg)
++            lc5 = self._lifecycle_v5_cfg()
++            lc4 = self._lifecycle_v4_cfg()
++            lc6 = self._lifecycle_v6_cfg()
++            if not getattr(self, "_lifecycle_cfg_dumped", False):
++                # print the EFFECTIVE lifecycle / management parameters once (audit; 2026-09-20)
++                self._lifecycle_cfg_dumped = True
++                try:
++                    import json as _json
++                    from omegaconf import OmegaConf as _OC
++                    _mg = _OC.to_container(self.config.env.skills_only_memory.get("management", {}), resolve=True) \
++                        if hasattr(self.config.env, "skills_only_memory") else {}
++                    print("[LifecycleConfig] management=" + _json.dumps(_mg, sort_keys=True, default=str))
++                    print("[LifecycleConfig] v4=" + _json.dumps(lc4, sort_keys=True, default=str))
++                    print("[LifecycleConfig] v5=" + _json.dumps(lc5, sort_keys=True, default=str))
++                    print("[LifecycleConfig] v6=" + _json.dumps(lc6, sort_keys=True, default=str))
++                    print(f"[LifecycleConfig] env_name={self.config.env.get('env_name')} "
++                          f"skill_gen_mode={self.config.env.skills_only_memory.get('skill_gen_mode')} "
++                          f"top_k_task={self.config.env.skills_only_memory.get('top_k_task')} "
++                          f"top_k_step={self.config.env.skills_only_memory.get('top_k_step')} "
++                          f"similarity_threshold={self.config.env.skills_only_memory.get('similarity_threshold')}")
++                except Exception as _e:
++                    print(f"[LifecycleConfig] dump failed: {_e}")
++            if lc6 and rm is not None and hasattr(rm, "run_lifecycle_v6"):
++                ev = rm.run_lifecycle_v6(int(self.global_steps), e_min=lc6["e_min"], del_se_mult=lc6["del_se_mult"],
++                                         deact_floor_min=lc6["deact_floor_min"], deact_max_utility=lc6["deact_max_utility"])
++                print(f"[LifecycleV6] step {self.global_steps}: protected={ev['protected']} deactivated={ev['deactivated']} deleted={ev['deleted']}")
++                self._append_lifecycle_events("lifecycle", ev)
++                lc5 = {}; lc4 = {}  # v6 replaces v5/v4 exits
++            if lc5 and rm is not None and hasattr(rm, "run_lifecycle_v5"):
++                ev = rm.run_lifecycle_v5(int(self.global_steps), e_min=lc5["e_min"], del_se_mult=lc5["del_se_mult"],
++                                         deact_thresh=lc5["deact_thresh"], deact_max_utility=lc5["deact_max_utility"])
++                print(f"[LifecycleV5] step {self.global_steps}: protected={ev['protected']} deactivated={ev['deactivated']} deleted={ev['deleted']}")
++                self._append_lifecycle_events("lifecycle", ev)
++                lc4 = {}  # v5 replaces v4 exits
++            if lc4 and rm is not None and hasattr(rm, "run_lifecycle_v4"):
++                ev = rm.run_lifecycle_v4(int(self.global_steps), **lc4["params"])
++                print(f"[LifecycleV4] step {self.global_steps}: deactivated={ev['deactivated']} deleted={ev['deleted']}")
++                self._append_lifecycle_events("lifecycle", ev)
++                self._mirror_bank_to_val(rm)
++                self._sync_skills_to_retrieval_server(rm)
++                try:
++                    save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++                    rm.save_skills(os.path.join(save_dir, f"updated_skills_train_step{self.global_steps}.json"))
++                except Exception as e:
++                    print(f"[LifecycleV4] snapshot save failed: {e}")
++            elif (lc5 or lc6) and rm is not None:
++                self._mirror_bank_to_val(rm)
++                self._sync_skills_to_retrieval_server(rm)
++                try:
++                    save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++                    rm.save_skills(os.path.join(save_dir, f"updated_skills_train_step{self.global_steps}.json"))
++                except Exception as e:
++                    print(f"[LifecycleV5] snapshot save failed: {e}")
++            lc = self._lifecycle_v2_cfg()
++            if lc and rm is not None and hasattr(rm, "run_lifecycle_v2"):
++                ev = rm.run_lifecycle_v2(int(self.global_steps), **lc)
++                print(f"[LifecycleV2] step {self.global_steps}: annealed={ev['annealed']} "
++                      f"gated={ev['gated']} deactivated={ev['deactivated']} "
++                      f"deleted={ev['deleted']} stall={rm.skills.get('_admission_stall')}")
++                self._append_lifecycle_events("lifecycle", ev)
++                # The annealed per-skill inject_prob is read from the skill
++                # dicts the retrieval server returns, so every lifecycle pass
++                # must reach the server (and validation, and the on-disk
++                # snapshot for restart recovery) — not only adds/removals.
++                self._mirror_bank_to_val(rm)
++                self._sync_skills_to_retrieval_server(rm)
++                try:
++                    save_dir = self.config.trainer.get("default_local_dir", "./outputs")
++                    rm.save_skills(os.path.join(save_dir, f"updated_skills_train_step{self.global_steps}.json"))
++                except Exception as e:
++                    print(f"[LifecycleV2] snapshot save failed: {e}")
++        rr = getattr(envs, "_reranker", None)
++        if rr is not None and getattr(rr, "n_lists", 0):
++            print(f"[Rerank] step {self.global_steps} {phase}: reorder changed the top set in "
++                  f"{rr.n_changed}/{rr.n_lists} shortlists (alpha={rr.alpha})")
++            self._append_lifecycle_events(f"rerank_{phase}", {"lists": rr.n_lists, "changed": rr.n_changed})
++            rr.reset_counters()
++        psi.records = []  # consumed
++
++    def _update_skill_utilities_from_rollout(self, batch) -> None:
++        """
++        Update skill utilities (EMA) from this rollout. Per-task:
++        - task_utility_g = avg_success(with-skills half) - avg_success(baseline half); can be negative.
++          Used to update **task_skills** retrieved in task g (once per task).
++        - step_skill credit_i = success_i - success_baseline_g (trajectory i in task g); can be negative.
++          Reflects step-level advantage over the task's baseline; used to update **step_skills**.
++        Only runs when env.skills_only_memory.enable_dynamic_management is True.
++        In task_only mode we have no per_step_retrieved_by_traj; build a synthetic one from envs.retrieved_memories
++        so task_skills still get utility/retrieval_count/last_retrieval_step updated.
++        """
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        if not som_cfg.get("enable_dynamic_management", False):
++            return
++        if self._injection_mode() == "per_skill":
++            return  # replaced by _process_per_skill_rollout (two-arm counters)
++        retrieval_memory = getattr(self.envs, "retrieval_memory", None)
++        if retrieval_memory is None or not hasattr(retrieval_memory, "update_utilities_for_trajectory"):
++            return
++        mgr = som_cfg.get("management", {}) or {}
++        nt = getattr(batch, "non_tensor_batch", None) or {}
++        traj_index_arr = nt.get("traj_index")
++        with_skills_mask = nt.get("with_skills_mask")
++        success_per_traj = nt.get("success_per_traj")
++        per_step_raw = nt.get("per_step_retrieved_by_traj")
++        # When row-level per_step is missing: try trajectory-level per_step_retrieved_for_record, or synthetic from envs.retrieved_memories (task_only / step_only)
++        if per_step_raw is None and traj_index_arr is not None:
++            ti = np.asarray(traj_index_arr).ravel().astype(np.int64)
++            n_rows = len(ti)
++            # 1) Try per_step_retrieved_for_record (trajectory-level): expand to row-level so utility/UCB can be updated
++            per_step_for_record = nt.get("per_step_retrieved_for_record")
++            if per_step_for_record is not None and len(per_step_for_record) > 0:
++                n_traj_record = len(per_step_for_record)
++                per_step_raw = np.array(
++                    [per_step_for_record[int(ti[r])] if int(ti[r]) < n_traj_record else [] for r in range(n_rows)],
++                    dtype=object,
++                )
++            # 2) task_only / step_only: rollout does not collect per_step; build synthetic from envs.retrieved_memories
++            if per_step_raw is None and getattr(self.envs, "retrieved_memories", None) is not None:
++                mode = (som_cfg.get("skill_gen_mode") or "task_step").strip().lower()
++                mems = self.envs.retrieved_memories
++                n_traj = len(mems)
++                if mode == "task_only":
++                    per_step_traj = [
++                        [{"task_skills": list(mems[i].get("task_skills", [])), "step_skills": []}]
++                        for i in range(n_traj)
++                    ]
++                elif mode == "step_only":
++                    per_step_traj = [
++                        [{"task_skills": [], "step_skills": list(mems[i].get("step_skills", []))}]
++                        for i in range(n_traj)
++                    ]
++                else:
++                    per_step_traj = None
++                if per_step_traj is not None:
++                    per_step_raw = np.array(
++                        [per_step_traj[int(ti[r])] if int(ti[r]) < n_traj else [] for r in range(n_rows)],
++                        dtype=object,
++                    )
++        if success_per_traj is None or per_step_raw is None or traj_index_arr is None:
++            return
++        traj_index_arr = np.asarray(traj_index_arr).ravel().astype(np.int64)
++        n_traj = int(np.max(traj_index_arr)) + 1
++        if n_traj == 0:
++            return
++        # Collapse row-level to trajectory-level (first row per trajectory)
++        first_row = np.array([np.where(traj_index_arr == g)[0][0] for g in range(n_traj)], dtype=np.int64)
++        success_per_traj = np.asarray(success_per_traj).ravel()[first_row]
++        if with_skills_mask is not None:
++            with_skills_mask = np.asarray(with_skills_mask).ravel()[first_row]
++        else:
++            with_skills_mask = np.ones(n_traj, dtype=bool)
++        per_step = [per_step_raw[int(first_row[g])] for g in range(n_traj)]
++        default_beta = float(mgr.get("utility_ema_beta", 0.1))
++        beta_task = float(mgr.get("utility_ema_beta_task", default_beta))
++        beta_step = float(mgr.get("utility_ema_beta_step", default_beta))
++        if beta_task <= 0 and beta_step <= 0:
++            return
++        use_baseline_for_credit = mgr.get("credit_use_baseline", True)
++        rollout_n = int(getattr(self.config.env.rollout, "n", 0) or 0) or 1
++        num_tasks = (n_traj + rollout_n - 1) // rollout_n
++        total_updated = 0
++        for g in range(num_tasks):
++            start, end = g * rollout_n, min((g + 1) * rollout_n, n_traj)
++            group_idx = np.arange(start, end)
++            baseline_idx = group_idx[~with_skills_mask[start:end]]
++            with_skills_idx = group_idx[with_skills_mask[start:end]]
++            success_baseline_g = float(np.mean(success_per_traj[baseline_idx])) if len(baseline_idx) > 0 and use_baseline_for_credit else 0.0
++            task_utility_g = (float(np.mean(success_per_traj[with_skills_idx])) - success_baseline_g) if len(with_skills_idx) > 0 else 0.0
++            task_skill_ids_g = set()
++            for i in with_skills_idx:
++                for step_snap in (per_step[i] if i < len(per_step) else []):
++                    for s in step_snap.get("task_skills", []):
++                        sid = s.get("skill_id")
++                        if sid:
++                            task_skill_ids_g.add(sid)
++            if task_skill_ids_g and beta_task > 0:
++                n = retrieval_memory.update_utilities_for_trajectory(
++                    list(task_skill_ids_g), task_utility_g, self.global_steps, beta_task
++                )
++                total_updated += n
++            for i in with_skills_idx:
++                # step_skill credit = success_i - success_baseline_of_same_task,
++                # representing relative advantage over that task baseline (can be negative).
++                credit_i = float(success_per_traj[i]) - success_baseline_g if use_baseline_for_credit else float(success_per_traj[i])
++                step_skill_ids_i = set()
++                for step_snap in (per_step[i] if i < len(per_step) else []):
++                    for s in step_snap.get("step_skills", []):
++                        sid = s.get("skill_id")
++                        if sid:
++                            step_skill_ids_i.add(sid)
++                if step_skill_ids_i and beta_step > 0:
++                    n = retrieval_memory.update_utilities_for_trajectory(
++                        list(step_skill_ids_i), credit_i, self.global_steps, beta_step
++                    )
++                    total_updated += n
++        if total_updated > 0:
++            print(f"[SkillUtility] Updated {total_updated} skill utility entries (per-task task_utility + per-trajectory step_utility)")
++
++    def _apply_intrinsic_reward(self, batch) -> None:
++        """
++        Add intrinsic_reward_i = (success_i - success_baseline_i) * coeff to the last valid token
++        of each trajectory. success_baseline_i is **per-task**: mean(success of baseline trajectories
++        in the same task as trajectory i). Uses traj_index (stable across balance_batch) to map rows.
++        Only runs when enable_dynamic_management is True; params from .management.
++        """
++        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
++        if not som_cfg.get("enable_dynamic_management", False):
++            return
++        mgr = som_cfg.get("management", {}) or {}
++        if not mgr.get("intrinsic_reward_enabled", False):
++            return
++        nt = getattr(batch, "non_tensor_batch", None) or {}
++        success_per_traj = nt.get("success_per_traj")
++        with_skills_mask = nt.get("with_skills_mask")
++        traj_index_arr = nt.get("traj_index")
++        if success_per_traj is None or traj_index_arr is None:
++            return
++        success_per_traj = np.asarray(success_per_traj).ravel()
++        traj_index_arr = np.asarray(traj_index_arr).ravel().astype(np.int64)
++        n_traj = int(np.max(traj_index_arr)) + 1
++        if n_traj == 0:
++            return
++        # Collapse row-level to trajectory-level (first row per trajectory)
++        first_row = np.array([np.where(traj_index_arr == g)[0][0] for g in range(n_traj)], dtype=np.int64)
++        success_per_traj = success_per_traj[first_row]
++        if with_skills_mask is not None:
++            with_skills_mask = np.asarray(with_skills_mask).ravel()[first_row]
++        else:
++            with_skills_mask = np.ones(n_traj, dtype=bool)
++        rollout_n = int(getattr(self.config.env.rollout, "n", 0) or 0) or 1
++        num_tasks = (n_traj + rollout_n - 1) // rollout_n
++        success_baseline_per_traj = np.zeros(n_traj, dtype=np.float64)
++        # Baseline definition: "ab" (original) = mean success of the no-skills
++        # episodes in the group; "group_mean" = mean success of the whole group.
++        # Under per-skill injection the no-skills subset is tiny/empty, so
++        # "group_mean" is the meaningful choice there (decided by smoke test).
++        baseline_mode = str(mgr.get("intrinsic_baseline_mode", "ab"))
++        for g in range(num_tasks):
++            start, end = g * rollout_n, min((g + 1) * rollout_n, n_traj)
++            group_idx = np.arange(start, end)
++            if baseline_mode == "group_mean":
++                baseline_g = float(np.mean(success_per_traj[group_idx])) if len(group_idx) > 0 else 0.0
++            else:
++                baseline_idx = group_idx[~with_skills_mask[start:end]]
++                baseline_g = float(np.mean(success_per_traj[baseline_idx])) if len(baseline_idx) > 0 else 0.0
++            success_baseline_per_traj[start:end] = baseline_g
++        coeff = float(mgr.get("intrinsic_reward_coefficient", 0.1))
++        intrinsic_per_traj = (success_per_traj - success_baseline_per_traj) * coeff
++        last_row_per_traj = {}
++        for i in range(len(traj_index_arr)):
++            t = int(traj_index_arr[i])
++            last_row_per_traj[t] = i
++        scores = batch.batch["token_level_scores"]
++        response_mask = batch.batch.get("response_mask")
++        if response_mask is None:
++            response_mask = batch.batch.get("attention_mask")
++        if response_mask is None:
++            return
++        num_rows = scores.shape[0]
++        resp_len = scores.shape[1]
++        if response_mask.shape[0] != num_rows or response_mask.shape[1] < resp_len:
++            return
++        for i in range(num_rows):
++            if i >= len(traj_index_arr):
++                continue
++            traj_idx = int(traj_index_arr[i])
++            if i != last_row_per_traj.get(traj_idx, -1):
++                continue
++            if traj_idx < 0 or traj_idx >= len(intrinsic_per_traj):
++                continue
++            last_valid = None
++            for j in range(resp_len - 1, -1, -1):
++                if j < response_mask.shape[1] and response_mask[i, j].item() != 0:
++                    last_valid = j
++                    break
++            if last_valid is not None:
++                scores[i, last_valid] = scores[i, last_valid] + float(intrinsic_per_traj[traj_idx])
++
++    def _collect_failed_trajectories(
++        self,
++        inputs: list,
++        outputs: list,
++        scores: list,
++        batch=None,
++        with_skills_mask=None,
++    ) -> list:
++        """
++        Collect failed trajectories for analysis.
++
++        If batch is provided, reconstruct full trajectory history (including observations)
++        by traj_uid, consistent with validation logic.
++        If enable_dynamic_management and baseline_ab_split are enabled and with_skills_mask
++        is provided, only keep failed trajectories from the with-skills half
++        (with_skills_mask=True) for reflection/skill update; successful trajectories
++        are not restricted.
++        """
++        failed = []
++        
++        # If batch is provided, reconstruct full trajectory history like validation does
++        if batch is not None and 'traj_uid' in batch.non_tensor_batch:
++            traj_uids = batch.non_tensor_batch['traj_uid']
++            
++            # Debug: print batch structure
++            print(f"[CollectFailedTraj] Batch keys: {list(batch.batch.keys())}")
++            print(f"[CollectFailedTraj] Non-tensor keys: {list(batch.non_tensor_batch.keys())}")
++            print(f"[CollectFailedTraj] Batch size: {len(outputs)}, Unique traj_uids: {len(set(traj_uids))}")
++            
++            # Extract observations from input_ids
++            # input_ids contains the full input sequence for each step
++            # For training, each step's input_ids contains: initial_prompt + all previous turns + current observation
++            observation_texts = []
++            if 'input_ids' in batch.batch:
++                input_ids_list = batch.batch['input_ids']
++                print(f"[CollectFailedTraj] Found input_ids, shape: {input_ids_list.shape if hasattr(input_ids_list, 'shape') else len(input_ids_list)}")
++                
++                # Decode each input_ids to get the full text
++                # The observation is embedded in the input_ids, but we need to extract it
++                # For now, we'll use the full decoded text as observation context
++                # (The actual observation extraction is complex and depends on the exact format)
++                for idx, full_input_ids in enumerate(input_ids_list):
++                    # Decode the full input (contains prompt + observation history)
++                    full_text = self.tokenizer.decode(full_input_ids, skip_special_tokens=True)
++                    
++                    # For training, input_ids at each step contains the accumulated history
++                    # We can use the full text as observation context, or extract just the latest observation
++                    # For simplicity, we'll use the full text minus the prompt and response
++                    prompt_text = inputs[idx] if idx < len(inputs) else ""
++                    response_text = outputs[idx] if idx < len(outputs) else ""
++                    
++                    # Try to extract observation by removing known parts
++                    obs_text = full_text
++                    if prompt_text and prompt_text in obs_text:
++                        # Remove prompt from the beginning
++                        obs_text = obs_text[len(prompt_text):].strip()
++                    if response_text and response_text in obs_text:
++                        # Remove response from the end
++                        obs_text = obs_text[:-len(response_text)].strip()
++                    
++                    # If observation is still very long, it might contain the full history
++                    # In that case, we keep it as is (it will be handled by _format_trajectory)
++                    observation_texts.append(obs_text)
++            else:
++                print(f"[CollectFailedTraj] Warning: No input_ids in batch, using empty observations")
++                observation_texts = [""] * len(outputs)
++            
++            # Group by traj_uid to reconstruct full trajectories (include query_text per step for retrieval_obs)
++            query_texts_batch = batch.non_tensor_batch.get('query_text') if batch is not None else None
++            traj_dict = {}
++            for idx, (inp, out, score, traj_uid) in enumerate(zip(inputs, outputs, scores, traj_uids)):
++                if traj_uid not in traj_dict:
++                    traj_dict[traj_uid] = {
++                        'inputs': [],
++                        'outputs': [],
++                        'observations': [],
++                        'query_texts': [],
++                        'scores': [],
++                        'indices': []
++                    }
++                traj_dict[traj_uid]['inputs'].append(inp)
++                traj_dict[traj_uid]['outputs'].append(out)
++                traj_dict[traj_uid]['observations'].append(observation_texts[idx] if idx < len(observation_texts) else "")
++                if query_texts_batch is not None and idx < len(query_texts_batch):
++                    qt = query_texts_batch[idx]
++                    traj_dict[traj_uid]['query_texts'].append(qt if isinstance(qt, str) else str(qt))
++                else:
++                    traj_dict[traj_uid]['query_texts'].append("")
++                traj_dict[traj_uid]['scores'].append(score)
++                traj_dict[traj_uid]['indices'].append(idx)
++            
++            print(f"[CollectFailedTraj] Grouped into {len(traj_dict)} unique trajectories")
++            # Per-trajectory with_skills flag: under baseline_ab_split, only failed
++            # trajectories with with_skills=True are used for reflection/skill update.
++            traj_uid_to_with_skills = {}
++            if with_skills_mask is not None:
++                wsm = np.asarray(with_skills_mask).ravel()
++                for tid, tdata in traj_dict.items():
++                    idx0 = tdata["indices"][0]
++                    traj_uid_to_with_skills[tid] = bool(wsm[idx0]) if idx0 < len(wsm) else True
++            
++            # Decide which failed trajectories to keep: by-group (one per low-success-rate group) or all
++            traj_uids_to_collect = []
++            chosen_traj_info = {}  # traj_uid -> {group_uid, group_success_rate, group_size, group_failed_count}
++            has_uid = 'uid' in batch.non_tensor_batch
++            print(f"[CollectFailedTraj] batch has 'uid': {has_uid}")
++            if has_uid:
++                uids = batch.non_tensor_batch['uid']
++                try:
++                    sample_uids = list(np.unique(uids))[:3] if hasattr(np, 'unique') else list(set(uids.ravel().tolist()))[:3]
++                except Exception:
++                    sample_uids = list(uids)[:3] if hasattr(uids, '__len__') else []
++                print(f"[CollectFailedTraj] sample group uids (first 3): {sample_uids}")
++                group_threshold = self.config.env.get('skills_only_memory', {}).get(
++                    'skill_update_group_success_rate_threshold', 0.5
++                )
++                # traj_uid -> uid (from first row of each traj)
++                traj_to_uid = {}
++                for idx, tid in enumerate(traj_uids):
++                    if tid not in traj_to_uid:
++                        traj_to_uid[tid] = uids[idx] if idx < len(uids) else None
++                # uid -> list of traj_uid
++                uid_to_trajs = defaultdict(list)
++                for tid, uid in traj_to_uid.items():
++                    if uid is not None:
++                        uid_to_trajs[uid].append(tid)
++                num_groups = len(uid_to_trajs)
++                group_sizes = [len(tids) for tids in uid_to_trajs.values()]
++                print(f"[CollectFailedTraj] Grouping: {num_groups} groups (uids), trajectories per group: min={min(group_sizes)}, max={max(group_sizes)} (expected group_size from env.rollout.n)")
++                # For each group with success rate <= threshold, pick one failed traj at random
++                for uid, tids in uid_to_trajs.items():
++                    success_count = sum(
++                        1 for t in tids
++                        if not any(s <= 0 for s in traj_dict[t]['scores'])
++                    )
++                    rate = success_count / len(tids) if tids else 0.0
++                    _v4_sel = str(((self.config.env.get("skills_only_memory") or {}).get("management") or {})
++                                  .get("reflection_select", "")) == "v4"
++                    if (rate < group_threshold) if _v4_sel else (rate <= group_threshold):
++                        failed_in_group = [
++                            t for t in tids
++                            if any(s <= 0 for s in traj_dict[t]['scores'])
++                        ]
++                        if failed_in_group:
++                            chosen = random.choice(failed_in_group)
++                            traj_uids_to_collect.append(chosen)
++                            chosen_traj_info[chosen] = {
++                                'group_uid': str(uid),
++                                'group_success_rate': round(rate, 4),
++                                'group_size': len(tids),
++                                'group_failed_count': len(failed_in_group),
++                            }
++                            print(f"[CollectFailedTraj] Selected traj {chosen} from group uid={uid}, "
++                                  f"group_success_rate={rate:.4f}, group_size={len(tids)}, failed_in_group={len(failed_in_group)}")
++                print(f"[CollectFailedTraj] Group-based: {len(traj_uids_to_collect)} groups with success_rate<={group_threshold}, one traj per group")
++            else:
++                traj_uids_to_collect = [
++                    tid for tid, tdata in traj_dict.items()
++                    if any(s <= 0 for s in tdata['scores'])
++                ]
++            # When enable_dynamic_management + baseline_ab_split are on, only use
++            # failed trajectories from the with-skills group for reflection/skill update.
++            _mgr = (self.config.env.get("skills_only_memory") or {}).get("management") or {}
++            _enable_mgmt = (self.config.env.get("skills_only_memory") or {}).get("enable_dynamic_management", False)
++            _baseline_ab = _enable_mgmt and _mgr.get("baseline_ab_split", False)
++            if _baseline_ab and traj_uid_to_with_skills:
++                n_before = len(traj_uids_to_collect)
++                traj_uids_to_collect = [tid for tid in traj_uids_to_collect if traj_uid_to_with_skills.get(tid, True)]
++                if n_before != len(traj_uids_to_collect):
++                    print(f"[CollectFailedTraj] baseline_ab_split: only experience-group failures for reflection/skills, kept {len(traj_uids_to_collect)} of {n_before}")
++            
++            def build_failed_item(traj_uid, traj_data):
++                initial_prompt = traj_data['inputs'][0]
++                task_type = self._detect_task_type_from_input(initial_prompt)
++                dialogue_parts = [f"Initial Prompt: {initial_prompt}"]
++                for turn_idx, (obs, action) in enumerate(zip(traj_data['observations'], traj_data['outputs'])):
++                    if obs.strip():
++                        dialogue_parts.append(f"\nTurn {turn_idx + 1}:")  # 1-based (Turn 1, 2, ...) so summarizer ERROR_TURN and query_texts[idx] align
++                        dialogue_parts.append(f"  Observation: {obs}")
++                        dialogue_parts.append(f"  Action: {action}")
++                    else:
++                        dialogue_parts.append(f"\nTurn {turn_idx + 1}: {action}")
++                full_dialogue = "\n".join(dialogue_parts)
++                failed_item = {
++                    'task': initial_prompt,
++                    'trajectory': [{'action': full_dialogue, 'observation': ''}],
++                    'task_type': task_type,
++                    'full_dialogue': True,
++                    'query_texts': traj_data.get('query_texts', []),
++                }
++                try:
++                    from agent_system.memory.trajectory_refinement import build_refined_trajectory
++                    from agent_system.memory.task_extraction import extract_short_task_for_retrieval
++                    task_short = extract_short_task_for_retrieval(initial_prompt)
++                    obs_list = None
++                    if 'anchor_obs' in batch.non_tensor_batch:
++                        anchor_obs = batch.non_tensor_batch['anchor_obs']
++                        obs_list = [anchor_obs[i] if i < len(anchor_obs) else '' for i in traj_data['indices']]
++                    if obs_list is None or len(obs_list) != len(traj_data['outputs']):
++                        # Fallback: build obs_list from query_texts (format "task\n\nCurrent observation: obs")
++                        qts = traj_data.get('query_texts', [])
++                        if qts and len(qts) == len(traj_data['outputs']):
++                            sep = "\n\nCurrent observation: "
++                            obs_list = []
++                            for qt in qts:
++                                if sep in (qt or ""):
++                                    obs_list.append((qt or "").split(sep, 1)[1].strip())
++                                else:
++                                    obs_list.append((qt or "").strip())
++                            if not task_short and qts:
++                                raw = (qts[0] or "").split(sep, 1)[0].strip() if sep in (qts[0] or "") else ""
++                                task_short = extract_short_task_for_retrieval(raw) if raw else extract_short_task_for_retrieval(initial_prompt)
++                        else:
++                            obs_list = None
++                    if obs_list is not None and len(obs_list) == len(traj_data['outputs']):
++                        refined = build_refined_trajectory(task_short or extract_short_task_for_retrieval(initial_prompt), obs_list, traj_data['outputs'])
++                        failed_item['refined_trajectory'] = refined
++                except Exception as e:
++                    print(f"[CollectFailedTraj] refined_trajectory failed: {e}")
++                return failed_item
++
++            for traj_uid in traj_uids_to_collect:
++                traj_data = traj_dict[traj_uid]
++                failed_item = build_failed_item(traj_uid, traj_data)
++                failed_item["traj_uid"] = traj_uid  # keep trajectory id for downstream matching/audit
++                if traj_uid in chosen_traj_info:
++                    failed_item.update(chosen_traj_info[traj_uid])
++                    # For summarize_success: attach one success trajectory from same group if any
++                    group_uid = failed_item.get('group_uid')
++                    tids = uid_to_trajs.get(group_uid, [])
++                    success_in_group = [
++                        t for t in tids
++                        if not any(s <= 0 for s in traj_dict[t]['scores'])
++                    ]
++                    if success_in_group:
++                        chosen_success = random.choice(success_in_group)
++                        failed_item['success_trajectory'] = build_failed_item(chosen_success, traj_dict[chosen_success])
++                    else:
++                        failed_item['success_trajectory'] = None
++                failed.append(failed_item)
++        else:
++            # Original logic: process each sample independently (for validation or old format)
++            for inp, out, score in zip(inputs, outputs, scores):
++                if score <= 0:  # failed trajectory
++                    # Try to infer task type
++                    task_type = self._detect_task_type_from_input(inp)
++                    
++                    # Check whether output contains full dialogue history ("Turn" keyword)
++                    if "Turn" in out and ("Observation:" in out or "Action:" in out):
++                        # Full dialogue-history format: store directly without truncation.
++                        failed.append({
++                            'task': inp,  # Keep full initial prompt (no truncation)
++                            'trajectory': [{'action': out, 'observation': ''}],  # Full dialogue history is kept in action
++                            'task_type': task_type,
++                            'full_dialogue': True,  # Mark as full-dialogue format
++                        })
++                    else:
++                        # Legacy single-action format: keep previous behavior with longer truncation.
++                        failed.append({
++                            'task': inp[:2000] if len(inp) > 2000 else inp,  # Truncate at 2000 chars
++                            'trajectory': [{'action': out[:2000] if len(out) > 2000 else out, 'observation': ''}],
++                            'task_type': task_type,
++                            'full_dialogue': False,
++                        })
++        max_traj = self.config.env.get('skills_only_memory', {}).get('max_trajectories_for_skill_update', 10)
++        _mgr_sel = (self.config.env.get("skills_only_memory") or {}).get("management") or {}
++        if str(_mgr_sel.get("reflection_select", "")) == "v4":
++            # v4: groups with 0 < success rate
++            # first (ascending), then all-failed groups in random order; at most
++            # max_traj groups.
++            partial = sorted([t for t in failed if t.get('group_success_rate', 0.0) > 0],
++                             key=lambda t: t.get('group_success_rate', 0.0))
++            zero = [t for t in failed if not t.get('group_success_rate', 0.0) > 0]
++            random.shuffle(zero)
++            ordered = partial + zero
++            print(f"[CollectFailedTraj] v4 selection: {len(partial)} partial-success + {len(zero)} all-failed "
++                  f"groups eligible, keeping {min(len(ordered), max_traj)}")
++            return ordered[:max_traj]
++        # v2 admission throttling: when the cap bites, keep the most severely
++        # failed groups (lowest group success rate) instead of positional order.
++        # Stable sort: items without group_success_rate (validation / legacy
++        # format) sort last and keep their relative order.
++        if len(failed) > max_traj:
++            failed = sorted(failed, key=lambda t: t.get('group_success_rate', float('inf')))
++        capped = failed[:max_traj]
++        if len(failed) > max_traj:
++            print(f"[CollectFailedTraj] Capped to {max_traj} trajectories (had {len(failed)}), "
++                  f"kept lowest group_success_rate first; config: max_trajectories_for_skill_update")
++        return capped
++
++    def _detect_task_type_from_input(self, inp: str) -> str:
++        """Infer task type from input text."""
++        try:
++            if "appworld" in str(self.config.env.get("env_name", "")).lower():
++                return "appworld"   # the AlfWorld keyword rules below would mislabel AppWorld prompts
++        except Exception:
++            pass
++        inp_lower = inp.lower()
++        if 'clean' in inp_lower:
++            return 'clean'
++        elif 'heat' in inp_lower:
++            return 'heat'
++        elif 'cool' in inp_lower:
++            return 'cool'
++        elif 'look at' in inp_lower and ('lamp' in inp_lower or 'light' in inp_lower):
++            return 'look_at_obj_in_light'
++        elif 'examine' in inp_lower:
++            return 'examine'
++        else:
++            return 'pick_and_place'
++
++    def _update_skills_from_training_data(self, current_step_failures: list):
++        """
++        Update the skill bank using failed trajectories from the current step only.
++        Called every training step; uses only the failures just collected this step.
++        """
++        if not current_step_failures:
++            print("[SkillUpdate-Train] No failed trajectories from current step, skipping update")
++            return
++
++        trajectories_to_analyze = current_step_failures
++        update_config = self.config.env.skills_only_memory
++
++        # Lazy-init SkillUpdater (for external API / local skill service, see skill_updater_kwargs_from_config)
++        if not hasattr(self, 'skill_updater'):
++            self.skill_updater = SkillUpdater(**skill_updater_kwargs_from_config(update_config))
++
++        # use the training envs' retrieval_memory directly (not via val_envs)
++        retrieval_memory = None
++        if hasattr(self, 'envs') and hasattr(self.envs, 'retrieval_memory'):
++            retrieval_memory = self.envs.retrieval_memory
++        if retrieval_memory is None:
++            print("[SkillUpdate-Train] No retrieval_memory found in training envs")
++            return
++
++        # Persist failed trajectories to disk (if enabled)
++        save_traj = update_config.get('update_save_traj', False)
++        save_dir = self.config.trainer.get('default_local_dir', './outputs')
++        if save_traj:
++            failed_traj_path = os.path.join(save_dir, f'failed_trajectories_train_step{self.global_steps}.json')
++            try:
++                import json
++                os.makedirs(save_dir, exist_ok=True)
++                print(f"[SkillUpdate-Train] Using {len(trajectories_to_analyze)} trajectories for save/LLM (current step)")
++                
++                # Initialize SkillUpdater (if needed) to reuse its formatting method.
++                if not hasattr(self, 'skill_updater'):
++                    self.skill_updater = SkillUpdater(**skill_updater_kwargs_from_config(update_config))
++                
++                # Format trajectories to match LLM input payloads.
++                formatted_trajectories = []
++                for traj in trajectories_to_analyze:
++                    # Save only task / task_type / refined_trajectory, etc.
++                    # Skip original_trajectory and llm_prompt_section.
++                    formatted_traj = {
++                        'task': traj['task'],
++                        'task_type': traj['task_type'],
++                        'full_dialogue': traj.get('full_dialogue', False),
++                    }
++                    if 'refined_trajectory' in traj:
++                        formatted_traj['refined_trajectory'] = traj['refined_trajectory']  # AlfWorld refined format
++                    # Debug: keep group-level stats for diagnostics.
++                    for key in ('group_uid', 'group_success_rate', 'group_size', 'group_failed_count'):
++                        if key in traj:
++                            formatted_traj[key] = traj[key]
++                    formatted_trajectories.append(formatted_traj)
++                
++                with open(failed_traj_path, 'w', encoding='utf-8') as f:
++                    json.dump(formatted_trajectories, f, indent=2, ensure_ascii=False)
++                print(f"[SkillUpdate-Train] Saved {len(formatted_trajectories)} failed trajectories to {failed_traj_path}")
++            except Exception as e:
++                print(f"[SkillUpdate-Train] Warning: Failed to save trajectories: {e}")
++                import traceback
++                traceback.print_exc()
++
++        print(
++            f"[SkillUpdate-Train] Analyzing {len(trajectories_to_analyze)} trajectories (current step) "
++            f"(model={self.skill_updater.model}, backend={self.skill_updater.api_type})..."
++        )
++        if trajectories_to_analyze and any('group_success_rate' in t for t in trajectories_to_analyze):
++            for i, t in enumerate(trajectories_to_analyze):
++                if 'group_uid' in t:
++                    print(f"  traj[{i}] group_uid={t.get('group_uid')}, group_success_rate={t.get('group_success_rate')}, group_size={t.get('group_size')}, group_failed_count={t.get('group_failed_count')}")
++        new_skills, llm_metadata = self.skill_updater.analyze_failures(
++            failed_trajectories=trajectories_to_analyze,
++            current_skills=retrieval_memory.skills,
++            return_metadata=True,
++        )
++
++        # Save complete LLM call information (prompt, response, metadata)
++        # Save LLM call info whenever we ran skill update (so we can verify input/output even if save_traj=False)
++        save_dir = self.config.trainer.get('default_local_dir', './outputs')
++        try:
++            os.makedirs(save_dir, exist_ok=True)
++            llm_call_path = os.path.join(save_dir, f'llm_call_train_step{self.global_steps}.json')
++            prompts_sent_to_llm = llm_metadata.get('summarizer_queries', [])
++            llm_call_data = {
++                'step': self.global_steps,
++                'update_source': 'train',
++                'prompts_sent_to_llm': prompts_sent_to_llm,
++                'raw_responses': llm_metadata.get('raw_responses', []),
++                'llm_metadata': llm_metadata,
++                'failed_trajectories_analyzed': len(trajectories_to_analyze),
++                'new_skills_generated': len(new_skills),
++            }
++            with open(llm_call_path, 'w', encoding='utf-8') as f:
++                json.dump(llm_call_data, f, indent=2, ensure_ascii=False)
++            print(f"[SkillUpdate-Train] Saved LLM call info (prompts + raw_responses) to {llm_call_path}")
++        except Exception as e:
++            print(f"[SkillUpdate-Train] Warning: Failed to save LLM call info: {e}")
++        if save_traj:
++            try:
++                # Write summarizer query and ERROR_TURN back to failed_trajectories JSON
++                # for memory persistence.
++                summarizer_queries = llm_metadata.get('summarizer_queries', [])
++                error_turns = llm_metadata.get('error_turns', [])
++                if summarizer_queries or error_turns:
++                    failed_traj_path = os.path.join(save_dir, f'failed_trajectories_train_step{self.global_steps}.json')
++                    formatted_with_queries = []
++                    for i, traj in enumerate(trajectories_to_analyze):
++                        ft = {'task': traj['task'], 'task_type': traj['task_type'], 'full_dialogue': traj.get('full_dialogue', False)}
++                        if 'refined_trajectory' in traj:
++                            ft['refined_trajectory'] = traj['refined_trajectory']
++                        for key in ('group_uid', 'group_success_rate', 'group_size', 'group_failed_count'):
++                            if key in traj:
++                                ft[key] = traj[key]
++                        ft['summarizer_query'] = summarizer_queries[i] if i < len(summarizer_queries) else None
++                        ft['error_turn'] = error_turns[i] if i < len(error_turns) else None
++                        formatted_with_queries.append(ft)
++                    with open(failed_traj_path, 'w', encoding='utf-8') as f:
++                        json.dump(formatted_with_queries, f, indent=2, ensure_ascii=False)
++                    print(f"[SkillUpdate-Train] Appended summarizer_query and error_turn to {failed_traj_path}")
++            except Exception as e:
++                print(f"[SkillUpdate-Train] Warning: Failed to save LLM call info: {e}")
++
++        mode = llm_metadata.get('mode', '')
++        is_task_step_mode = mode in ('task_only', 'step_only', 'task_step')
++        task_skills = llm_metadata.get('task_skills', []) if is_task_step_mode else []
++        _cs = int(self.global_steps)
++        lc4 = self._lifecycle_v4_cfg()
++        lc5 = self._lifecycle_v5_cfg()
++        lc6 = self._lifecycle_v6_cfg()
++        lc = self._lifecycle_v2_cfg()
++        if lc6 and not lc5:
++            lc5 = {"family_mode": lc6["family_mode"], "bank_cap": lc6["bank_cap"], "e_min": lc6["e_min"], "del_se_mult": lc6["del_se_mult"]}
++        if lc5 and lc5.get("family_mode", "none") != "none":
++            # v5: tag every candidate with the family of its origin task (from the
++            # task part of its retrieval key), so task-level retrieval can filter by family.
++            from agent_system.environments.task_family import family_of_skill as _fos
++            for _sk in list(new_skills or []) + list(task_skills or []):
++                if isinstance(_sk, dict) and not _sk.get("family"):
++                    _sk["family"] = _fos(_sk, lc5["family_mode"])
++        if lc4 and hasattr(retrieval_memory, 'add_skills_v4'):
++            adm_events = []
++            _v6kw_step = {"max_admit": lc6["max_step_admit"], "dedup_deleted_scope": lc6["dedup_deleted_scope"]} if lc6 else {}
++            _v6kw_task = {"max_admit": lc6["max_task_admit"], "dedup_deleted_scope": lc6["dedup_deleted_scope"]} if lc6 else {}
++            if lc6 and int(lc6.get("task_cap_family_min", 0) or 0) > 0:
++                _v6kw_task["cap_exempt_family_below"] = int(lc6["task_cap_family_min"])
++            if lc6 and lc6.get("task_demand_exempt") and task_skills:
++                try:
++                    from agent_system.memory.admission_demand import mark_demand_exempt as _mde
++                    _som = self.config.env.get("skills_only_memory", {}) or {}
++                    _topk = int(_som.get("top_k_task", _som.get("top_k", 1)) or 1)
++                    _below = int(lc6.get("task_demand_below", 0) or 0) or _topk
++                    _n_ex = _mde(task_skills, getattr(self, "_train_task_offered", {}) or {}, _below)
++                    self._demand_exempt_info = {"exempt": int(_n_ex), "candidates": len(task_skills), "below": int(_below),
++                                                "tasks_seen": len(getattr(self, "_train_task_offered", {}) or {})}
++                    print(f"[SkillAdmission] step {_cs}: demand-exempt task candidates = {_n_ex}/{len(task_skills)} (offered < {_below}; top_k_task={_topk})")
++                except Exception as _e:
++                    # never silent: without the marks the run behaves like the plain cap
++                    self._demand_exempt_info = {"error": str(_e)}
++                    print(f"[SkillAdmission][ERROR] step {_cs}: demand-exempt marking FAILED ({_e}); this step falls back to the plain task cap")
++            if new_skills and mode in ('step_only', 'task_step'):
++                adm_events += retrieval_memory.add_skills_v4(
++                    new_skills, category='step', created_at_step=_cs,
++                    dedup_threshold=lc4['dedup_threshold'],
++                    dedup_include_deleted=lc4['dedup_include_deleted'], **_v6kw_step)
++            if task_skills and mode in ('task_only', 'task_step'):
++                adm_events += retrieval_memory.add_skills_v4(
++                    task_skills, category='task', created_at_step=_cs,
++                    dedup_threshold=lc4['dedup_threshold'],
++                    dedup_include_deleted=lc4['dedup_include_deleted'], **_v6kw_task)
++            n_cand = len(adm_events)
++            n_dup = sum(1 for e in adm_events if e.startswith('dedup_skipped'))
++            n_capdrop = sum(1 for e in adm_events if e.startswith('cap_dropped'))
++            for e in adm_events:
++                print(f"[SkillAdmission] {e}")
++            _overcap = {}
++            if lc6 and hasattr(retrieval_memory, 'evict_v6'):
++                evicted, _overcap = retrieval_memory.evict_v6(_cs, cap=lc6['bank_cap'], e_min=lc6['e_min'],
++                                                              unevaluable_tier=bool(lc6.get('evict_unevaluable', False)))
++                for e in evicted:
++                    print(f"[EvictV6] {e}")
++                if any(_overcap.values()):
++                    print(f"[EvictV6] step {_cs}: over capacity (no eligible skill with u<=0): {_overcap}")
++            elif lc5 and hasattr(retrieval_memory, 'evict_v5'):
++                evicted = retrieval_memory.evict_v5(_cs, cap=lc5['bank_cap'], e_min=lc5['e_min'], se_mult=lc5['del_se_mult'])
++                for e in evicted:
++                    print(f"[EvictV5] {e}")
++            else:
++                evicted = retrieval_memory.evict_eq7(
++                    _cs, cap=lc4['bank_cap'], eta=lc4['evict_eta'],
++                    protect_steps=lc4['evict_protect_steps'])
++                for e in evicted:
++                    print(f"[Eq7Eviction] {e}")
++            print(f"[SkillAdmission] step {_cs}: candidates={n_cand} dedup_skipped={n_dup} cap_dropped={n_capdrop} "
++                  f"dedup_rate={(n_dup / n_cand) if n_cand else 0.0:.3f} evicted={len(evicted)} "
++                  f"pools={retrieval_memory.get_skill_count()}")
++            if adm_events or evicted or any(_overcap.values()):
++                self._append_lifecycle_events("admission", {
++                    "events": adm_events, "candidates": n_cand, "dedup_skipped": n_dup, "cap_dropped": n_capdrop,
++                    "demand_exempt": getattr(self, "_demand_exempt_info", None),
++                    "evicted": evicted, "overcap": _overcap, "pools": retrieval_memory.get_skill_count()})
++            if not (new_skills or task_skills):
++                print("[SkillUpdate-Train] No new skills generated")
++            self._mirror_bank_to_val(retrieval_memory)
++        elif lc and hasattr(retrieval_memory, 'add_skills_v2'):
++            # v2 admission throttling: at most 1 skill admitted per pool per
++            # step (candidates already come from the most severely failed
++            # group, see _collect_failed_trajectories); bank_cap respected,
++            # capacity-stall fallback evicts min retrieval_count.
++            bank_cap = int(lc.get('bank_cap', 32))
++            stall_limit = int(lc.get('stall_limit', 5))
++            adm_events = []
++            if new_skills and mode in ('step_only', 'task_step'):
++                adm_events += retrieval_memory.add_skills_v2(
++                    new_skills, category='step', created_at_step=_cs,
++                    bank_cap=bank_cap, stall_limit=stall_limit, max_admit=1)
++            if task_skills and mode in ('task_only', 'task_step'):
++                adm_events += retrieval_memory.add_skills_v2(
++                    task_skills, category='task', created_at_step=_cs,
++                    bank_cap=bank_cap, stall_limit=stall_limit, max_admit=1)
++            for e in adm_events:
++                print(f"[SkillAdmission] {e}")
++            if adm_events:
++                self._append_lifecycle_events("admission", adm_events)
++            if not (new_skills or task_skills):
++                print("[SkillUpdate-Train] No new skills generated")
++            # keep validation bank identical to the training bank (adds AND
++            # any stall eviction that happened inside the admission lane)
++            self._mirror_bank_to_val(retrieval_memory)
++        else:
++            _lc_before = self._bank_ids(retrieval_memory) if self._lifecycle_logging_on() else {}
++            if new_skills and mode in ('step_only', 'task_step'):
++                added = retrieval_memory.add_skills(new_skills, category='step', created_at_step=_cs)
++                print(f"[SkillUpdate-Train] Added {added} step_skills to training envs")
++                if hasattr(self, 'val_envs') and hasattr(self.val_envs, 'retrieval_memory') and self.val_envs.retrieval_memory:
++                    self.val_envs.retrieval_memory.add_skills(new_skills, category='step', created_at_step=_cs)
++            elif new_skills:
++                print("[SkillUpdate-Train] Ignoring new_skills (only task/step categories supported)")
++            else:
++                print("[SkillUpdate-Train] No new skills generated")
++            if task_skills and mode in ('task_only', 'task_step'):
++                added_task = retrieval_memory.add_skills(task_skills, category='task', created_at_step=_cs)
++                print(f"[SkillUpdate-Train] Added {added_task} task_skills to training envs")
++                if hasattr(self, 'val_envs') and self.val_envs.retrieval_memory:
++                    self.val_envs.retrieval_memory.add_skills(task_skills, category='task', created_at_step=_cs)
++            self._log_admission_event(retrieval_memory, _lc_before,
++                                      new_skills if mode in ('step_only', 'task_step') else [],
++                                      task_skills if mode in ('task_only', 'task_step') else [], source="train")
++        if new_skills or task_skills:
++            save_path = os.path.join(save_dir, f'updated_skills_train_step{self.global_steps}.json')
++            retrieval_memory.save_skills(save_path)
++            self._sync_skills_to_retrieval_server(retrieval_memory)
++        return
++
+     def init_workers(self):
+         """Initialize distributed training workers using Ray backend.
+ 
+@@ -941,7 +3100,11 @@
+             f.write(str(self.global_steps))
+ 
+     def _load_checkpoint(self):
++        _dld = self.config.trainer.default_local_dir
++        _resume_trace(_dld, f"_load_checkpoint ENTER cwd={__import__('os').getcwd()} "
++                            f"resume_mode={self.config.trainer.resume_mode}")
+         if self.config.trainer.resume_mode == "disable":
++            _resume_trace(_dld, "_load_checkpoint EXIT resume_mode=disable")
+             return 0
+ 
+         # load from hdfs
+@@ -957,7 +3120,9 @@
+         # find global_step_folder
+         if self.config.trainer.resume_mode == "auto":
+             if global_step_folder is None:
+-                print("Training from scratch")
++                _resume_trace(_dld, f"_load_checkpoint EXIT no-ckpt-found under {checkpoint_folder} "
++                                    f"-> TRAINING FROM SCRATCH")
++                print("Training from scratch", flush=True)
+                 return 0
+         else:
+             if self.config.trainer.resume_mode == "resume_path":
+@@ -967,7 +3132,8 @@
+                 if not os.path.isabs(global_step_folder):
+                     working_dir = os.getcwd()
+                     global_step_folder = os.path.join(working_dir, global_step_folder)
+-        print(f"Load from checkpoint folder: {global_step_folder}")
++        _resume_trace(_dld, f"_load_checkpoint FOUND {global_step_folder}")
++        print(f"Load from checkpoint folder: {global_step_folder}", flush=True)
+         # set global step
+         self.global_steps = int(global_step_folder.split("global_step_")[-1])
+ 
+@@ -991,6 +3157,47 @@
+         else:
+             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
+ 
++        # load saved skills from checkpoint dir so resume continues with the same skill bank
++        self._load_resume_skills(global_step_folder)
++
++    def _load_resume_skills(self, global_step_folder: str):
++        """If env uses SkillsOnlyMemory, load the latest updated_skills_train_step*.json from the checkpoint dir."""
++        import re
++        _dld = self.config.trainer.default_local_dir
++        _resume_trace(_dld, f"_load_resume_skills ENTER folder={global_step_folder} "
++                            f"global_steps={self.global_steps}")
++        retrieval_memory = getattr(self.envs, "retrieval_memory", None)
++        if retrieval_memory is None or not hasattr(retrieval_memory, "load_skills"):
++            _resume_trace(_dld, "_load_resume_skills EXIT no retrieval_memory / no load_skills")
++            return
++        # Use normpath so trailing slash does not make dirname point to global_step_* instead of exp dir
++        exp_dir = os.path.dirname(os.path.normpath(global_step_folder))
++        if not os.path.isdir(exp_dir):
++            return
++        pattern = re.compile(r"updated_skills_train_step(\d+)\.json")
++        best_path, best_step = None, -1
++        try:
++            for f in os.listdir(exp_dir):
++                m = pattern.match(f)
++                if m:
++                    step = int(m.group(1))
++                    if step <= self.global_steps and step > best_step:
++                        path = os.path.join(exp_dir, f)
++                        if os.path.isfile(path):
++                            best_path, best_step = path, step
++        except OSError as e:
++            print(f"[Resume] Could not list skills in {exp_dir}: {e}", flush=True)
++            return
++        if best_path is None:
++            _resume_trace(_dld, f"_load_resume_skills EXIT no snapshot <= {self.global_steps} in {exp_dir}")
++            return
++        if retrieval_memory.load_skills(best_path):
++            if hasattr(self, "val_envs") and getattr(self.val_envs, "retrieval_memory", None) and hasattr(self.val_envs.retrieval_memory, "load_skills"):
++                self.val_envs.retrieval_memory.load_skills(best_path)
++            self._sync_skills_to_retrieval_server(retrieval_memory)
++            _resume_trace(_dld, f"_load_resume_skills LOADED path={best_path} step={best_step}")
++            print(f"[Resume] Loaded skills from {best_path} (step {best_step}) and synced to retrieval server", flush=True)
++
+     def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen"):
+         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
+         attention_mask = batch.batch["attention_mask"]
+@@ -1027,10 +3234,15 @@
+         # load checkpoint before doing anything
+         self._load_checkpoint()
+ 
++        # Sync current skills to retrieval server so validation (and first train) can retrieve;
++        # otherwise remote server may have no skills before first train update.
++        if getattr(self.envs, "retrieval_memory", None) and self.config.env.get("skills_only_memory", {}).get("skill_retrieval_service_url"):
++            self._sync_skills_to_retrieval_server(self.envs.retrieval_memory)
++
+         # perform validation before training
+         # currently, we only support validation using the reward_function.
+         if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+-            val_metrics = self._validate()
++            val_metrics = self._validate_and_log()
+             assert val_metrics, f"{val_metrics=}"
+             pprint(f"Initial validation metrics: {val_metrics}")
+             logger.log(data=val_metrics, step=self.global_steps)
+@@ -1079,12 +3291,51 @@
+                         #     self.async_rollout_manager.sleep()
+ 
+                         ################ agent-environment loop ###############
++                        self.envs.ledger_global_step = self.global_steps
++                        self.envs.ledger_phase = "train"
+                         gen_batch_output = self.traj_collector.multi_turn_loop(
+                                                                 gen_batch=gen_batch,
+                                                                 actor_rollout_wg=self.actor_rollout_wg,
+                                                                 envs=self.envs,
+                                                                 is_train=True,
+                                                                 )
++                        # record retrieved skills for this train step
++                        if (hasattr(self.envs, "retrieved_memories") and self.envs.retrieved_memories is not None):
++                            nt = getattr(gen_batch_output, "non_tensor_batch", None) or {}
++                            # Prefer trajectory-level key for recording (works with/without enable_dynamic_management)
++                            per_step_list = None
++                            ti_record = None
++                            # Prefer by_traj + traj_index: row count matches batch rows,
++                            # and selecting the first row per trajectory recovers the full step list.
++                            if nt.get("per_step_retrieved_by_traj") is not None and nt.get("traj_index") is not None:
++                                per_step_list = [nt["per_step_retrieved_by_traj"]]
++                                ti_record = [nt["traj_index"]]
++                            elif nt.get("per_step_retrieved_for_record") is not None:
++                                per_step_list = [nt["per_step_retrieved_for_record"]]
++                            elif nt.get("per_step_retrieved_by_traj") is not None:
++                                per_step_list = [nt["per_step_retrieved_by_traj"]]
++                                if nt.get("traj_index") is not None:
++                                    ti_record = [nt["traj_index"]]
++                            self._record_retrieved_skills(
++                                step=self.global_steps,
++                                phase="train",
++                                memories_list=[self.envs.retrieved_memories],
++                                per_step_retrievals_list=per_step_list,
++                                traj_index_for_record=ti_record,
++                            )
++                            self._write_d2skill_episode_ledger(gen_batch_output, "train", self.envs)
++                            # Dynamic memory: utility update (only when enable_dynamic_management)
++                            if self.config.env.get("skills_only_memory", {}).get("enable_dynamic_management", False):
++                                if self._injection_mode() == "per_skill":
++                                    self._process_per_skill_rollout(gen_batch_output, phase="train")
++                                else:
++                                    self._update_skill_utilities_from_rollout(gen_batch_output)
++                            # Remove per-step keys before adjust_batch so row-level indexing never sees trajectory-level length.
++                            if hasattr(gen_batch_output, "non_tensor_batch"):
++                                gen_batch_output.non_tensor_batch.pop("per_step_retrieved_by_traj", None)
++                                gen_batch_output.non_tensor_batch.pop("per_step_retrieved_for_record", None)
++                        if self._injection_mode() != "per_skill":
++                            self._process_control_arm_rollout(gen_batch_output, phase="train")
+                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
+                         with _timer("gen_max", timing_raw):
+                             gen_baseline_batch = deepcopy(gen_batch)
+@@ -1108,6 +3359,35 @@
+                     del batch
+                     batch = gen_batch_output
+ 
++                    if self.config.env.get('skills_only_memory', {}).get('enable_dynamic_update', False):
++                        update_source = self.config.env.get('skills_only_memory', {}).get('update_source', 'validation')
++                        if update_source in ['train', 'all']:
++                            _inp = batch.batch["prompts"] if "prompts" in batch.batch else batch.batch["input_ids"]
++                            _train_inputs = self.tokenizer.batch_decode(_inp, skip_special_tokens=True)
++                            _train_outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
++                            ep_rew = batch.non_tensor_batch.get("episode_rewards")
++                            _train_scores = np.asarray(ep_rew).ravel().tolist() if ep_rew is not None else [0.0] * len(_train_inputs)
++                            # per_skill mode: no half-group restriction — every episode is
++                            # probabilistically treated, and with an empty bank the mask is
++                            # all-False, which would block skill generation forever.
++                            _wsm = (None if self._injection_mode() == "per_skill"
++                                    else batch.non_tensor_batch.get("with_skills_mask"))
++                            new_failures = self._collect_failed_trajectories(
++                                _train_inputs, _train_outputs, _train_scores, batch=batch,
++                                with_skills_mask=_wsm,
++                            )
++                            # TIMED (internal review). This region sat between two
++                            # `_timer` blocks with none of its own, so its cost showed up only
++                            # as "step minus the sum of its parts". Measured today it is
++                            # 26-45 s, small -- but it is the teacher's network call plus a
++                            # full bank write, and BOTH grow with the bank, so the day it
++                            # stops being small it would still present only as an
++                            # unattributed remainder. I already misread that remainder once
++                            # today (it was validation, which IS timed).
++                            with _timer("skill_update", timing_raw):
++                                self._update_skills_from_training_data(current_step_failures=new_failures)
++                                self._save_bank_snapshot()   # observation only (lifecycle_logging)
++
+                     if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:
+                         step_rewards_tensor = core_gigpo.compute_step_discounted_returns(
+                             batch=batch,
+@@ -1196,15 +3476,21 @@
+                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
+                         batch.batch["token_level_scores"] = reward_tensor
+ 
++                        # Intrinsic reward: success_i - success_baseline, add to last token of each trajectory
++                        self._apply_intrinsic_reward(batch)
++
+                         print(f"{list(reward_extra_infos_dict.keys())=}")
+                         if reward_extra_infos_dict:
+                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
+ 
+                         # compute rewards. apply_invalid_action_penalty if available
+                         if self.config.actor_rollout_ref.actor.get('use_invalid_action_penalty', True):
+-                            batch, invalid_metrics = apply_invalid_action_penalty(batch,
+-                                                                                  invalid_action_penalty_coef=self.config.actor_rollout_ref.actor.invalid_action_penalty_coef,
+-                                                                                  )
++                            batch, invalid_metrics = apply_invalid_action_penalty(
++                                batch,
++                                invalid_action_penalty_coef=self.config.actor_rollout_ref.actor.invalid_action_penalty_coef,
++                                tokenizer=self.tokenizer,
++                                use_think_penalty=self.config.actor_rollout_ref.actor.get('use_think_penalty', True),
++                            )
+                             metrics.update(invalid_metrics)
+ 
+                         # compute rewards. apply_kl_penalty if available
+@@ -1256,7 +3542,8 @@
+                     if rollout_data_dir:
+                         with _timer("dump_rollout_generations", timing_raw):
+                             print(batch.batch.keys())
+-                            inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
++                            _prompts = batch.batch["prompts"] if "prompts" in batch.batch else batch.batch["input_ids"]
++                            inputs = self.tokenizer.batch_decode(_prompts, skip_special_tokens=True)
+                             outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
+                             scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
+                             self._dump_generations(
+@@ -1270,7 +3557,7 @@
+                     # validate
+                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and (is_last_step or self.global_steps % self.config.trainer.test_freq == 0):
+                         with _timer("testing", timing_raw):
+-                            val_metrics: dict = self._validate()
++                            val_metrics: dict = self._validate_and_log()
+                             if is_last_step:
+                                 last_val_metrics = val_metrics
+                         metrics.update(val_metrics)

@@ -1,0 +1,58 @@
+--- upstream/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
++++ ours/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
+@@ -38,6 +38,13 @@
+ from omegaconf import DictConfig, OmegaConf, ListConfig
+ from tensordict import TensorDict
+ from vllm import LLM, SamplingParams
++
++try:  # AMD/ROCm shim -- see enable_sleep_mode below
++    from vllm.platforms import current_platform as _vllm_current_platform
++    _SLEEP_MODE_OK = bool(_vllm_current_platform.is_sleep_mode_available())
++except Exception:
++    _SLEEP_MODE_OK = True
++
+ from vllm.distributed import parallel_state as vllm_ps
+ 
+ from verl import DataProto
+@@ -184,7 +191,13 @@
+ 
+         self.inference_engine = LLM(
+             model=model_path,
+-            enable_sleep_mode=True,
++            # AMD/ROCm: vLLM gates sleep mode on
++            # Platform.is_sleep_mode_available(), which in this build returns
++            # `self._enum == PlatformEnum.CUDA` (vllm/platforms/interface.py:152)
++            # and ROCm does not override it -- so requesting it raises
++            # "Sleep mode is not supported on current platform" at ModelConfig
++            # validation. Ask for it only where it exists; no-op on NVIDIA.
++            enable_sleep_mode=_SLEEP_MODE_OK,
+             tensor_parallel_size=tensor_parallel_size,
+             distributed_executor_backend="external_launcher",
+             dtype=config.dtype,
+@@ -206,8 +219,12 @@
+             **engine_kwargs,
+         )
+ 
+-        # Offload vllm model to reduce peak memory usage
+-        self.inference_engine.sleep(level=1)
++        # Offload vllm model to reduce peak memory usage.
++        # Only valid when the engine was created with enable_sleep_mode=True,
++        # which ROCm does not support (see _SLEEP_MODE_OK above). On ROCm the
++        # engine simply keeps its KV cache resident for the whole run.
++        if _SLEEP_MODE_OK:
++            self.inference_engine.sleep(level=1)
+ 
+         kwargs = dict(
+             n=1,
+@@ -223,6 +240,11 @@
+             if hasattr(SamplingParams(), str(k)):
+                 kwargs[k] = config.get(k)
+ 
++        import os as _os
++        if _os.environ.get("CAPEVOLVE_STOP_OUTPUT"):
++            # match our eval runner: cut generation before hallucinated env output
++            kwargs["stop"] = ["\nOutput:", "\nUSER:"]
++            kwargs["detokenize"] = True  # vllm requires it for stop strings
+         print(f"kwargs: {kwargs}")
+         self.sampling_params = SamplingParams(**kwargs)
+ 
