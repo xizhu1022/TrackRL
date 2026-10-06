@@ -105,17 +105,3 @@ Retrieval, shared with the skill-augmented baselines:
 Policy optimization follows standard GRPO: Qwen3-4B-Instruct-2507, 16 tasks per step, 8 episodes
 per group, 160 steps, learning rate 1e-6, `ε` 0.2, KL weight `β` 0.01, invalid-action penalty
 `ν` 1.0, vLLM rollout, at most 50 turns on ALFWorld and 40 on AppWorld.
-
-## Acknowledgement
-
-Built on `verl-agent`, the implementation of GiGPO, which is itself built on
-[veRL](https://github.com/volcengine/verl).
-
-```bibtex
-@inproceedings{gigpo2025,
-  title     = {Group-in-Group Policy Optimization for LLM Agent Training},
-  author    = {Feng, Lang and others},
-  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
-  year      = {2025}
-}
-```
