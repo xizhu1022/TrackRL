@@ -226,7 +226,7 @@ class SkillsOnlyMemory(BaseMemory):
         # Caches for task_skills and step_skills (keyed by retrieval_obs)
         self._task_skill_embeddings_cache: Optional[Dict] = None
         self._step_skill_embeddings_cache: Optional[Dict] = None
-        # v4 content-dedup embeddings keyed by (skill_id, "title\nprinciple")
+        # content-dedup embeddings keyed by (skill_id, "title\nprinciple")
         self._content_emb_cache: Dict[Any, Any] = {}
 
         self._normalize_all_skill_meta()
@@ -255,12 +255,12 @@ class SkillsOnlyMemory(BaseMemory):
         for f in ("arm_n_on", "arm_s_on", "arm_n_off", "arm_s_off"):
             if skill.get(f) is None:
                 skill[f] = 0.0
-        # v4 within-group utility accumulators (discounted): effective group
+        # within-group utility accumulators (discounted): effective group
         # count G, weight sum W, weighted difference sum S, weighted square sum Q.
         for f in ("util_G", "util_W", "util_S", "util_Q"):
             if skill.get(f) is None:
                 skill[f] = 0.0
-        # v5: undecayed evidence count (groups ever contributed); gates lifecycle exits.
+        # undecayed evidence count (groups ever contributed); gates lifecycle exits.
         if skill.get("util_E") is None:
             skill["util_E"] = 0.0
 
@@ -1208,7 +1208,7 @@ class SkillsOnlyMemory(BaseMemory):
                 skill["retrieval_count"] = int(skill.get("retrieval_count", 0)) + 1
                 skill["last_retrieval_step"] = global_step
                 increments += 1
-        # 3) recompute utility (v4: utility comes from update_within_group_from_records)
+        # 3) recompute utility (comes from update_within_group_from_records)
         if not set_utility:
             return increments
         for pool_name in ("task_skills", "step_skills"):
@@ -1224,223 +1224,16 @@ class SkillsOnlyMemory(BaseMemory):
     def _norm_cdf(x: float) -> float:
         return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
-    def run_lifecycle_v2(
-        self,
-        global_step: int,
-        mastery_gate: float = 30,
-        delete_gate: float = 50,
-        floor: int = 8,
-        p_min: float = 0.05,
-        p_max: float = 0.95,
-        deact_conf: float = 0.9,
-        deact_thresh: float = 0.7,
-        deact_floor_streak: int = 5,
-        deact_conf_streak_mode: bool = False,
-        del_util_thresh: float = 0.05,
-        del_conf: float = 0.9,
-        del_mastery: float = 0.3,
-        prog_window: int = 10,
-        bank_cap: int = 32,
-        stall_limit: int = 5,
-    ) -> Dict[str, Any]:
-        """v2 lifecycle (rules-and-gates table).
 
-        Per skill, from the two-arm counters:
-        - mastery = Beta-posterior mean of the CONTROL arm success rate;
-        - learning progress = mastery change over the last `prog_window` steps;
-        - injection probability = clip(1 - mastery, p_min, p_max), only once the
-          control arm has >= mastery_gate episodes; below the gate stays 0.5;
-        - deactivation: P(mastery > deact_thresh) > deact_conf AND the injection
-          probability has sat at its floor for `deact_floor_streak` consecutive
-          steps -> moved out of the active pool into skills["deactivated_skills"];
-        - deletion (all four): P(utility < del_util_thresh) > del_conf;
-          mastery < del_mastery; learning progress ~ 0 (change within 2 joint
-          standard errors across a full window); control arm >= delete_gate.
-          Never below `floor` skills per pool.
-        - capacity-stall fallback: a pool at bank_cap with no deletion for
-          `stall_limit` consecutive steps evicts its least-retrieved skill
-          (candidacy count, never the score) to free the admission lane.
-        Returns an event dict for logging/observability.
-        """
-        events: Dict[str, Any] = {"annealed": 0, "deactivated": [], "deleted": [],
-                                  "stall_evicted": [], "gated": 0}
-        stall = self.skills.setdefault("_admission_stall", {"task_skills": 0, "step_skills": 0})
-        self.skills.setdefault("deactivated_skills", [])
-        # Full-text archive of removed skills, so a human (or model) can later
-        # judge whether the mechanism deleted genuinely useful skills.
-        self.skills.setdefault("deleted_skills", [])
-        for pool_name in ("task_skills", "step_skills"):
-            pool = self.skills.get(pool_name, [])
-            deleted_this_step = False
-            removed_this_pool = 0  # deactivated + deleted in THIS pool (floor accounting)
-            keep: List[Dict[str, Any]] = []
-            for skill in pool:
-                self._normalize_skill_meta(skill)
-                n_off = float(skill.get("arm_n_off", 0.0)); s_off = float(skill.get("arm_s_off", 0.0))
-                n_on = float(skill.get("arm_n_on", 0.0)); s_on = float(skill.get("arm_s_on", 0.0))
-                m_mean = (1.0 + s_off) / (2.0 + n_off)
-                m_se = math.sqrt(max(m_mean * (1 - m_mean), 1e-9) / (3.0 + n_off))
-                skill["mastery_mean"] = round(m_mean, 4)
-                skill["mastery_se"] = round(m_se, 4)
-                hist = skill.setdefault("mastery_hist", [])
-                hist.append([int(global_step), round(m_mean, 4), round(m_se, 4)])
-                if len(hist) > prog_window + 2:
-                    del hist[0:len(hist) - (prog_window + 2)]
-                # learning progress ~ 0 test (needs a full window)
-                prog_flat = False
-                if len(hist) >= 2 and hist[-1][0] - hist[0][0] >= prog_window:
-                    dm = hist[-1][1] - hist[0][1]
-                    joint = 2.0 * math.sqrt(hist[-1][2] ** 2 + hist[0][2] ** 2)
-                    prog_flat = abs(dm) <= joint
-                    skill["progress_per_step"] = round(dm / max(1, hist[-1][0] - hist[0][0]), 5)
-                # annealed injection probability behind the evidence gate
-                if n_off >= mastery_gate:
-                    p = max(p_min, min(p_max, 1.0 - m_mean))
-                    skill["inject_prob"] = round(p, 3)
-                    events["annealed"] += 1
-                    skill["p_floor_streak"] = int(skill.get("p_floor_streak", 0)) + 1 if p <= p_min + 1e-9 else 0
-                else:
-                    skill["inject_prob"] = 0.5
-                    skill["p_floor_streak"] = 0
-                    events["gated"] += 1
-                # deactivation. Two modes:
-                # - default (v2-identical): confidence condition AND the inject
-                #   probability has sat at its floor for `deact_floor_streak` steps;
-                # - deact_conf_streak_mode (approved simplification, 2026-09-14,
-                #   config-gated for the version after v3): the confidence
-                #   condition alone, held `deact_floor_streak` consecutive steps
-                #   (decoupled from the probability clip values).
-                if n_off >= mastery_gate and m_se > 0:
-                    p_mastered = 1.0 - self._norm_cdf((deact_thresh - m_mean) / m_se)
-                    if deact_conf_streak_mode:
-                        skill["conf_streak"] = int(skill.get("conf_streak", 0)) + 1 if p_mastered > deact_conf else 0
-                        deact_now = int(skill.get("conf_streak", 0)) >= deact_floor_streak
-                    else:
-                        deact_now = p_mastered > deact_conf and int(skill.get("p_floor_streak", 0)) >= deact_floor_streak
-                    if deact_now:
-                        skill["deactivated_at"] = int(global_step)
-                        skill["deactivated_from"] = pool_name
-                        self.skills["deactivated_skills"].append(skill)
-                        events["deactivated"].append(f"{pool_name[:4]}/{skill.get('skill_id')}")
-                        removed_this_pool += 1
-                        continue
-                # deletion (four conditions, floor-protected; floor counts the
-                # skills that will remain ACTIVE in this pool after this pass)
-                if (len(pool) - removed_this_pool > floor and n_off >= delete_gate
-                        and n_on >= 1 and m_mean < del_mastery and prog_flat):
-                    u = s_on / max(n_on, 1e-9) - s_off / max(n_off, 1e-9)
-                    u_se = math.sqrt(max((s_on / max(n_on, 1e-9)) * (1 - s_on / max(n_on, 1e-9)), 1e-9) / n_on
-                                     + max(m_mean * (1 - m_mean), 1e-9) / n_off)
-                    p_useless = self._norm_cdf((del_util_thresh - u) / max(u_se, 1e-9))
-                    if p_useless > del_conf:
-                        skill["deleted_at"] = int(global_step)
-                        skill["deleted_from"] = pool_name
-                        skill["deleted_reason"] = f"u={u:+.3f} p_useless={p_useless:.2f} m={m_mean:.2f}"
-                        self.skills["deleted_skills"].append(skill)
-                        events["deleted"].append(
-                            f"{pool_name[:4]}/{skill.get('skill_id')} u={u:+.3f} m={m_mean:.2f}")
-                        deleted_this_step = True
-                        removed_this_pool += 1
-                        continue
-                keep.append(skill)
-            self.skills[pool_name] = keep
-            if removed_this_pool:
-                if pool_name == "task_skills":
-                    self._task_skill_embeddings_cache = None
-                else:
-                    self._step_skill_embeddings_cache = None
-            # capacity-stall bookkeeping
-            if len(keep) >= bank_cap and not deleted_this_step:
-                stall[pool_name] = int(stall.get(pool_name, 0)) + 1
-            else:
-                stall[pool_name] = 0
-        return events
 
-    def admit_with_throttle(self, pool_name: str, skill: Dict[str, Any],
-                            bank_cap: int, stall_limit: int) -> str:
-        """Admission lane for v2: one candidate per pool per step arrives here.
-        Returns 'admitted' | 'stall_evicted_then_admitted' | 'skipped_full'."""
-        pool = self.skills.setdefault(pool_name, [])
-        stall = self.skills.setdefault("_admission_stall", {"task_skills": 0, "step_skills": 0})
-        cache_attr = ("_task_skill_embeddings_cache" if pool_name == "task_skills"
-                      else "_step_skill_embeddings_cache")
-        if len(pool) < bank_cap:
-            pool.append(skill)
-            setattr(self, cache_attr, None)
-            return "admitted"
-        if int(stall.get(pool_name, 0)) >= stall_limit:
-            # evict the least-retrieved active skill (candidacy count, never the score)
-            idx = min(range(len(pool)), key=lambda i: int(pool[i].get("retrieval_count", 0)))
-            evicted = pool.pop(idx)
-            evicted["stall_evicted_at"] = True
-            evicted["deleted_from"] = pool_name
-            evicted["deleted_reason"] = "capacity_stall_eviction (min retrieval_count)"
-            self.skills.setdefault("deleted_skills", []).append(evicted)
-            pool.append(skill)
-            stall[pool_name] = 0
-            setattr(self, cache_attr, None)
-            return f"stall_evicted_then_admitted (out: {evicted.get('skill_id')})"
-        return "skipped_full"
-
-    def add_skills_v2(
-        self,
-        new_skills: List[Dict],
-        category: str,
-        created_at_step: int,
-        bank_cap: int,
-        stall_limit: int,
-        max_admit: int = 1,
-    ) -> List[str]:
-        """v2 admission lane: normalize + dedupe like add_skills, but admit at
-        most `max_admit` skill(s) per pool per step through admit_with_throttle
-        (bank_cap respected; capacity-stall fallback evicts min retrieval_count).
-
-        Returns one human-readable event string per candidate, e.g.
-        'admitted task/xxx <title>' / 'skipped_full ...' / 'dedup_skipped ...'
-        / 'throttled ...' — used by the trainer log and semantics reports.
-        """
-        if category not in ("task", "step"):
-            raise ValueError(f"category must be 'task' or 'step', got {category!r}")
-        pool_name = "task_skills" if category == "task" else "step_skills"
-        existing_ids = self._get_all_skill_ids()
-        content_keys = self._pool_content_fingerprints(pool_name)
-        events: List[str] = []
-        admitted = 0
-        for raw in new_skills:
-            skill = dict(raw)
-            title = str(skill.get("title", ""))[:60]
-            if admitted >= max_admit:
-                events.append(f"throttled {category}: {title}")
-                continue
-            skill.setdefault("utility", DEFAULT_UTILITY)
-            skill.setdefault("retrieval_count", DEFAULT_RETRIEVAL_COUNT)
-            skill.setdefault("last_retrieval_step", DEFAULT_LAST_RETRIEVAL_STEP)
-            skill["created_at_step"] = int(created_at_step)
-            fp = self._skill_content_fingerprint(skill)
-            if fp in content_keys:
-                events.append(f"dedup_skipped {category}: {title}")
-                continue
-            skill["skill_id"] = skill.get("skill_id") or (
-                self._next_task_skill_id() if category == "task" else self._next_step_skill_id())
-            if skill["skill_id"] in existing_ids:
-                events.append(f"id_collision_skipped {category}/{skill['skill_id']}")
-                continue
-            self._normalize_skill_meta(skill)
-            outcome = self.admit_with_throttle(pool_name, skill, bank_cap, stall_limit)
-            events.append(f"{outcome} {category}/{skill['skill_id']}: {title}")
-            if outcome.startswith(("admitted", "stall_evicted")):
-                admitted += 1
-                existing_ids.add(skill["skill_id"])
-                content_keys.add(fp)
-        return events
 
     # ------------------------------------------------------------------ #
-    # v4: within-group utility, lifecycle, Eq. 7 eviction, content dedup  #
+    # within-group utility, lifecycle, eviction, content dedup           #
     # ------------------------------------------------------------------ #
 
     @staticmethod
     def within_group_stats(skill: Dict[str, Any]) -> Tuple[float, Optional[float]]:
-        """(utility, standard error) from the v4 accumulators; se is None when G < 2."""
+        """(utility, standard error) from the accumulators; se is None when G < 2."""
         G = float(skill.get("util_G", 0.0) or 0.0)
         W = float(skill.get("util_W", 0.0) or 0.0)
         S = float(skill.get("util_S", 0.0) or 0.0)
@@ -1458,7 +1251,7 @@ class SkillsOnlyMemory(BaseMemory):
         records: List[Dict[str, Any]],
         gamma: float,
     ) -> Dict[str, Any]:
-        """v4 utility.
+        """Utility.
 
         1) Discount G, W, S, Q of every active skill by gamma.
         2) Group this step's train records by GRPO group. For each skill offered
@@ -1493,7 +1286,7 @@ class SkillsOnlyMemory(BaseMemory):
         for f in ("G", "W", "S", "Q"):
             pe[f] = float(pe.get(f, 0.0)) * g
             te[f] = float(te.get(f, 0.0)) * g
-        # v6: per-family success rate of the task-none episodes (policy without any
+        # per-family success rate of the task-none episodes (policy without any
         # task skill), decayed like the utility statistics; the mastered-deactivation
         # floor is max(r_f, deact_floor_min).
         fsr = self.skills.setdefault("_family_none_sr", {})
@@ -1562,233 +1355,9 @@ class SkillsOnlyMemory(BaseMemory):
             return 0.0
         return float(acc["s"]) / float(acc["n"])
 
-    def run_lifecycle_v4(
-        self,
-        global_step: int,
-        deact_conf: float = 0.9,
-        deact_thresh: float = 0.7,
-        deact_min_control: float = 30.0,
-        deact_max_utility: Optional[float] = None,
-        prog_window: int = 10,
-        del_se_mult: float = 2.0,
-        del_min_groups: float = 20.0,
-    ) -> Dict[str, Any]:
-        """v4 lifecycle.
 
-        Mastery (Beta posterior mean of the control-arm success rate) and the
-        learning-progress history are computed and logged for every skill
-        (learning progress is recorded only; it drives no decision). Task skills
-        only: deactivation when the control arm has >= deact_min_control
-        episodes and P(mastery > deact_thresh) > deact_conf; otherwise deletion
-        when G >= del_min_groups and utility + del_se_mult * se < 0. Step skills
-        leave only through capacity eviction.
-        """
-        events: Dict[str, Any] = {"deactivated": [], "deleted": []}
-        self.skills.setdefault("deactivated_skills", [])
-        self.skills.setdefault("deleted_skills", [])
-        for pool_name in ("task_skills", "step_skills"):
-            pool = self.skills.get(pool_name, [])
-            keep: List[Dict[str, Any]] = []
-            removed = 0
-            for skill in pool:
-                self._normalize_skill_meta(skill)
-                n_off = float(skill.get("arm_n_off", 0.0)); s_off = float(skill.get("arm_s_off", 0.0))
-                m_mean = (1.0 + s_off) / (2.0 + n_off)
-                m_se = math.sqrt(max(m_mean * (1 - m_mean), 1e-9) / (3.0 + n_off))
-                skill["mastery_mean"] = round(m_mean, 4)
-                skill["mastery_se"] = round(m_se, 4)
-                hist = skill.setdefault("mastery_hist", [])
-                hist.append([int(global_step), round(m_mean, 4), round(m_se, 4)])
-                if len(hist) > prog_window + 2:
-                    del hist[0:len(hist) - (prog_window + 2)]
-                if len(hist) >= 2 and hist[-1][0] - hist[0][0] >= prog_window:
-                    dm = hist[-1][1] - hist[0][1]
-                    skill["progress_per_step"] = round(dm / max(1, hist[-1][0] - hist[0][0]), 5)
-                    skill["progress_flat"] = abs(dm) <= 2.0 * math.sqrt(hist[-1][2] ** 2 + hist[0][2] ** 2)
-                if pool_name != "task_skills":
-                    keep.append(skill)
-                    continue
-                p_mastered = 1.0 - self._norm_cdf((deact_thresh - m_mean) / max(m_se, 1e-9))
-                u_now, _ = self.within_group_stats(skill)
-                util_ok = deact_max_utility is None or u_now <= float(deact_max_utility)
-                if n_off >= deact_min_control and p_mastered > deact_conf and util_ok:
-                    skill["deactivated_at"] = int(global_step)
-                    skill["deactivated_from"] = pool_name
-                    self.skills["deactivated_skills"].append(skill)
-                    events["deactivated"].append(f"task/{skill.get('skill_id')} m={m_mean:.2f}")
-                    removed += 1
-                    continue
-                u, se = self.within_group_stats(skill)
-                if (se is not None and float(skill.get("util_G", 0.0)) >= del_min_groups
-                        and u + del_se_mult * se < 0):
-                    skill["deleted_at"] = int(global_step)
-                    skill["deleted_from"] = pool_name
-                    skill["deleted_reason"] = f"harmful u={u:+.4f} se={se:.4f} m={m_mean:.2f}"
-                    self.skills["deleted_skills"].append(skill)
-                    events["deleted"].append(f"task/{skill.get('skill_id')} u={u:+.4f} se={se:.4f}")
-                    removed += 1
-                    continue
-                keep.append(skill)
-            self.skills[pool_name] = keep
-            if removed:
-                self._task_skill_embeddings_cache = None
-        return events
 
-    def evict_eq7(
-        self,
-        global_step: int,
-        cap: int = 300,
-        eta: float = 0.05,
-        protect_steps: int = 10,
-    ) -> List[Dict[str, Any]]:
-        """Paper Eq. 7: when a pool exceeds `cap`, remove skills in ascending
-        evict(m) = u_m + eta*sqrt(log(1+N)/(1+n_m)) until |pool| <= cap; skills
-        with global_step - created_at_step < protect_steps are exempt. Evicted
-        skills are archived in deleted_skills."""
-        removed_all: List[Dict[str, Any]] = []
-        self.skills.setdefault("deleted_skills", [])
-        for pool_name in ("task_skills", "step_skills"):
-            pool = self.skills.get(pool_name, [])
-            excess = len(pool) - int(cap)
-            if excess <= 0:
-                continue
-            N = sum(int(sk.get("retrieval_count", 0) or 0) for sk in pool)
-            log_N = math.log(1 + N) if N > 0 else 0.0
-            cands = []
-            for idx, sk in enumerate(pool):
-                if int(global_step) - int(sk.get("created_at_step", 0) or 0) < int(protect_steps):
-                    continue
-                u = float(sk.get("utility", 0.0) or 0.0)
-                n = int(sk.get("retrieval_count", 0) or 0)
-                score = u + (eta * math.sqrt(log_N / (1 + n)) if log_N > 0 else 0.0)
-                cands.append((score, idx))
-            cands.sort()
-            picked = {idx: score for score, idx in cands[:excess]}
-            if not picked:
-                continue
-            keep = []
-            for idx, sk in enumerate(pool):
-                if idx in picked:
-                    sk["deleted_at"] = int(global_step)
-                    sk["deleted_from"] = pool_name
-                    sk["deleted_reason"] = f"eq7_eviction score={picked[idx]:+.4f}"
-                    self.skills["deleted_skills"].append(sk)
-                    removed_all.append({"pool": pool_name, "skill_id": sk.get("skill_id"),
-                                        "evict_score": round(picked[idx], 6)})
-                else:
-                    keep.append(sk)
-            self.skills[pool_name] = keep
-            if pool_name == "task_skills":
-                self._task_skill_embeddings_cache = None
-            else:
-                self._step_skill_embeddings_cache = None
-        return removed_all
 
-    def run_lifecycle_v5(
-        self,
-        global_step: int,
-        e_min: float = 10.0,
-        del_se_mult: float = 2.0,
-        deact_thresh: float = 0.7,
-        deact_max_utility: float = 0.0,
-    ) -> Dict[str, Any]:
-        """v5 lifecycle: one evidence gate, two statistics.
-
-        For every active skill (both pools): mastery m from the control arm is
-        logged. Skills with undecayed evidence util_E < e_min are left alone.
-        Otherwise, in order: harmful deletion when u + del_se_mult*se < 0;
-        mastered deactivation (task pool only, needs a control arm) when
-        m - 2*se_m > deact_thresh and u <= deact_max_utility.
-        """
-        events: Dict[str, Any] = {"deactivated": [], "deleted": [], "protected": 0}
-        self.skills.setdefault("deactivated_skills", [])
-        self.skills.setdefault("deleted_skills", [])
-        for pool_name in ("task_skills", "step_skills"):
-            pool = self.skills.get(pool_name, [])
-            keep: List[Dict[str, Any]] = []
-            removed = 0
-            for skill in pool:
-                self._normalize_skill_meta(skill)
-                n_off = float(skill.get("arm_n_off", 0.0)); s_off = float(skill.get("arm_s_off", 0.0))
-                m_mean = (1.0 + s_off) / (2.0 + n_off)
-                m_se = math.sqrt(max(m_mean * (1 - m_mean), 1e-9) / (3.0 + n_off))
-                skill["mastery_mean"] = round(m_mean, 4)
-                skill["mastery_se"] = round(m_se, 4)
-                u, se = self.within_group_stats(skill)
-                E = float(skill.get("util_E", 0.0) or 0.0)
-                if E < e_min or se is None:
-                    events["protected"] += 1
-                    keep.append(skill)
-                    continue
-                if u + del_se_mult * se < 0:
-                    skill["deleted_at"] = int(global_step)
-                    skill["deleted_from"] = pool_name
-                    skill["deleted_reason"] = f"harmful u={u:+.4f} se={se:.4f} E={E:.0f}"
-                    self.skills["deleted_skills"].append(skill)
-                    events["deleted"].append(f"{pool_name[:4]}/{skill.get('skill_id')} u={u:+.4f} se={se:.4f} E={E:.0f}")
-                    removed += 1
-                    continue
-                if pool_name == "task_skills" and n_off > 0 and m_mean - 2.0 * m_se > deact_thresh and u <= deact_max_utility:
-                    skill["deactivated_at"] = int(global_step)
-                    skill["deactivated_from"] = pool_name
-                    skill["deactivated_reason"] = f"mastered m={m_mean:.3f} se={m_se:.3f} u={u:+.4f} E={E:.0f}"
-                    self.skills["deactivated_skills"].append(skill)
-                    events["deactivated"].append(f"task/{skill.get('skill_id')} m={m_mean:.2f} u={u:+.4f}")
-                    removed += 1
-                    continue
-                keep.append(skill)
-            self.skills[pool_name] = keep
-            if removed:
-                if pool_name == "task_skills":
-                    self._task_skill_embeddings_cache = None
-                else:
-                    self._step_skill_embeddings_cache = None
-        return events
-
-    def evict_v5(self, global_step: int, cap: int = 300, e_min: float = 10.0,
-                 se_mult: float = 2.0) -> List[Dict[str, Any]]:
-        """v5 capacity eviction: when a pool exceeds `cap`, remove skills with
-        util_E >= e_min in ascending order of u + se_mult*se (upper bound of the
-        utility) until |pool| <= cap. Skills below the evidence gate are never
-        evicted; if too few are eligible the pool stays above cap this step."""
-        removed_all: List[Dict[str, Any]] = []
-        self.skills.setdefault("deleted_skills", [])
-        for pool_name in ("task_skills", "step_skills"):
-            pool = self.skills.get(pool_name, [])
-            excess = len(pool) - int(cap)
-            if excess <= 0:
-                continue
-            cands = []
-            for idx, sk in enumerate(pool):
-                self._normalize_skill_meta(sk)
-                if float(sk.get("util_E", 0.0) or 0.0) < e_min:
-                    continue
-                u, se = self.within_group_stats(sk)
-                if se is None:
-                    continue
-                cands.append((u + se_mult * se, idx))
-            cands.sort()
-            picked = {idx: score for score, idx in cands[:excess]}
-            if not picked:
-                continue
-            keep = []
-            for idx, sk in enumerate(pool):
-                if idx in picked:
-                    sk["deleted_at"] = int(global_step)
-                    sk["deleted_from"] = pool_name
-                    sk["deleted_reason"] = f"capacity ub={picked[idx]:+.4f} E={float(sk.get('util_E', 0)):.0f}"
-                    self.skills["deleted_skills"].append(sk)
-                    removed_all.append({"pool": pool_name, "skill_id": sk.get("skill_id"),
-                                        "upper_bound": round(picked[idx], 6),
-                                        "E": float(sk.get("util_E", 0.0) or 0.0)})
-                else:
-                    keep.append(sk)
-            self.skills[pool_name] = keep
-            if pool_name == "task_skills":
-                self._task_skill_embeddings_cache = None
-            else:
-                self._step_skill_embeddings_cache = None
-        return removed_all
 
     @staticmethod
     def content_text(skill: Dict[str, Any]) -> str:
@@ -1836,9 +1405,9 @@ class SkillsOnlyMemory(BaseMemory):
         deact_floor_min: float = 0.5,
         deact_max_utility: float = 0.0,
     ) -> Dict[str, Any]:
-        """v6 lifecycle.
+        """Lifecycle.
 
-        Same evidence gate and harmful-deletion test as v5. Mastered deactivation
+        Mastered deactivation
         (task pool) uses a family-relative floor: m - 2*se_m >= max(r_f, deact_floor_min)
         where r_f is the decayed success rate of the task-none episodes of the skill's
         family, and u <= deact_max_utility. Every exit is recorded with u, se, z = u/se,
@@ -1903,12 +1472,12 @@ class SkillsOnlyMemory(BaseMemory):
         return max(0.0, float(e_min) - E) * (age + 1.0) / (E + 1.0)
 
     def evict_v6(self, global_step: int, cap: int = 300, e_min: float = 10.0, unevaluable_tier: bool = False):
-        """v6 capacity eviction: when a pool exceeds
+        """Capacity eviction: when a pool exceeds
         `cap`, remove skills with util_E >= e_min AND point estimate u <= 0 in ascending
         order of u until |pool| <= cap. When no such skill is left the pool stays over
         capacity (soft capacity); the over-capacity count is returned per pool.
 
-        `unevaluable_tier` (v6.3 option, default off): if the pool is still over capacity,
+        `unevaluable_tier` (option, default off): if the pool is still over capacity,
         remove skills with util_E < e_min in descending order of the projected number of
         steps they still need to reach e_min (`projected_steps_to_evidence`; ties: older
         first). Skills with enough evidence and u > 0 are never removed for capacity.
@@ -1991,27 +1560,27 @@ class SkillsOnlyMemory(BaseMemory):
         dedup_deleted_scope: str = "all",
         cap_exempt_family_below: Optional[int] = None,
     ) -> List[str]:
-        """v4 admission: every candidate is admitted unless its content
+        """Admission: every candidate is admitted unless its content
         embedding ("title\nprinciple") has cosine >= dedup_threshold with a skill
         of the same pool (active, plus deleted archive when enabled, plus
         candidates admitted earlier in this call). Capacity is handled afterwards
         by the eviction routine.
 
-        v6 additions: `max_admit` = per-call (per-step) admission cap; candidates
+        `max_admit` = per-call (per-step) admission cap; candidates
         are processed in the given order and, once the cap is reached, the rest are
-        recorded as `cap_dropped`. `dedup_deleted_scope` = "all" (v5: every archived
-        deletion is compared against) or "harmful" (v6: only skills whose
+        recorded as `cap_dropped`. `dedup_deleted_scope` = "all" (every archived
+        deletion is compared against) or "harmful" (only skills whose
         deleted_reason starts with "harmful" — capacity evictions do not block
         re-admission).
 
-        v6.2 (coverage-aware cap, default off): with `cap_exempt_family_below` = K > 0, a
+        Coverage-aware cap (default off): with `cap_exempt_family_below` = K > 0, a
         candidate that arrives after the cap is reached is still admitted when its task
         family has fewer than K active skills in this pool (counting admissions made
         earlier in the same call). Thin families fill up without waiting for their turn
         under the cap; families that already have K skills stay rate-limited, which keeps
         the per-skill evidence concentrated. Candidates without a family tag are capped.
 
-        v6.2 option C (demand-driven, no new constant): a candidate carrying the transient
+        Demand-driven (no new constant): a candidate carrying the transient
         flag `_cap_exempt` (set by the trainer when its source task was offered fewer than
         top_k task skills this step, see admission_demand.py) is admitted after the cap too.
         The flag is removed here and never stored."""
@@ -2125,7 +1694,7 @@ class SkillsOnlyMemory(BaseMemory):
                 'task_skills': loaded.get('task_skills') or [],
                 'step_skills': loaded.get('step_skills') or [],
             }
-            # v2 lifecycle state must survive supervisor restarts: the archive
+            # lifecycle state must survive supervisor restarts: the archive
             # of deactivated/deleted skills and the per-pool admission-stall
             # counters live in the same JSON snapshot.
             for extra in ('deactivated_skills', 'deleted_skills', '_admission_stall', '_step_pool_effect', '_task_pool_effect', '_family_none_sr'):

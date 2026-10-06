@@ -1,6 +1,6 @@
 --- upstream/verl/workers/sharding_manager/fsdp_vllm.py
 +++ ours/verl/workers/sharding_manager/fsdp_vllm.py
-@@ -45,6 +45,18 @@
+@@ -45,6 +45,18 @@ from verl.utils.vllm_utils import TensorLoRARequest, VLLMHijack, is_version_ge,
  
  from .base import BaseShardingManager
  
@@ -19,7 +19,7 @@
  logger = logging.getLogger(__file__)
  logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
  
-@@ -107,11 +119,27 @@
+@@ -107,11 +119,27 @@ class FSDPVLLMShardingManager(BaseShardingManager):
              self.gen_random_states = None
  
          self.base_sync_done: bool = 'dummy' not in load_format
@@ -47,7 +47,7 @@
          def __collect_lora_params()->OrderedDict:
              """
              collect lora params or full params if base model is not ready in vllm
-@@ -189,7 +217,9 @@
+@@ -189,7 +217,9 @@ class FSDPVLLMShardingManager(BaseShardingManager):
              log_gpu_memory_usage("After sync model weights in sharding manager", logger=logger)
              del params
          else:
@@ -58,7 +58,7 @@
                  self.inference_engine.wake_up(tags=["weights"])
              else:
                  self.inference_engine.wake_up()
-@@ -202,11 +232,15 @@
+@@ -202,11 +232,15 @@ class FSDPVLLMShardingManager(BaseShardingManager):
                  offload_fsdp_model_to_cpu(self.module)
              get_torch_device().empty_cache()
  
@@ -75,7 +75,7 @@
          # important: need to manually set the random states of each tp to be identical.
          if self.device_mesh is not None:
              self.torch_random_states = get_torch_device().get_rng_state()
-@@ -214,7 +248,29 @@
+@@ -214,7 +248,29 @@ class FSDPVLLMShardingManager(BaseShardingManager):
  
      @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)
      def __exit__(self, exc_type, exc_value, traceback):
@@ -106,7 +106,7 @@
          if vllm_version in (
              "0.5.4",
              "0.6.3",
-@@ -222,16 +278,9 @@
+@@ -222,16 +278,9 @@ class FSDPVLLMShardingManager(BaseShardingManager):
              self.inference_engine.offload_model_weights()
          else:
              self.inference_engine.sleep(level=1)
@@ -124,7 +124,7 @@
  
      @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)
      def preprocess_data(self, data: DataProto) -> DataProto:
-@@ -289,4 +338,25 @@
+@@ -289,4 +338,25 @@ class FSDPVLLMShardingManager(BaseShardingManager):
          loaded_params = model.load_weights(((name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param) for name, param in updated_params.items()))
  
          self.base_sync_done = True

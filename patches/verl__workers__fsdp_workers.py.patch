@@ -1,6 +1,6 @@
 --- upstream/verl/workers/fsdp_workers.py
 +++ ours/verl/workers/fsdp_workers.py
-@@ -596,9 +596,27 @@
+@@ -596,9 +596,27 @@ class ActorRolloutRefWorker(Worker):
                  processing_class=self.processor if self.processor is not None else self.tokenizer,
                  checkpoint_contents=self.config.actor.checkpoint.contents,
              )
@@ -28,7 +28,7 @@
          # Support all hardwares
          data = data.to(get_torch_device().current_device())
  
-@@ -671,6 +689,8 @@
+@@ -671,6 +689,8 @@ class ActorRolloutRefWorker(Worker):
  
      @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
      def compute_log_prob(self, data: DataProto):
@@ -37,7 +37,7 @@
          # when is_lora is True, we use the actor without lora applied to calculate the log_prob
          # which is mostly used for ref log_prob calculation
          assert self._is_actor
-@@ -713,6 +733,8 @@
+@@ -713,6 +733,8 @@ class ActorRolloutRefWorker(Worker):
  
      @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
      def compute_ref_log_prob(self, data: DataProto):
@@ -46,7 +46,7 @@
          if self._is_lora:
              # if _is_lora, actor without lora applied is the ref
              data.meta_info['is_lora'] = True
-@@ -748,6 +770,8 @@
+@@ -748,6 +770,8 @@ class ActorRolloutRefWorker(Worker):
  
      @register(dispatch_mode=Dispatch.ONE_TO_ALL)
      def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):

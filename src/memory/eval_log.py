@@ -285,11 +285,11 @@ def _trim_repeated(exp_dir: str, sub: str, got: Dict[str, List[Dict[str, Any]]],
                    expected: Optional[Dict[str, int]] = None) -> Dict[str, List[Dict[str, Any]]]:
     """A step validated twice (resume, or a run extended past its budget) appends a SECOND block of episodes to the
     same ledger file, and averaging both blocks silently produces a number that belongs to neither validation
-    (seen in v5's s160: 256 episodes = the original run plus the extension, .832 instead of the run's .797).
+    (an extended run can yield 256 episodes instead of 128, changing the reported figure).
     Which block is the right one depends on WHY the step was validated twice, and the ledger does not record that:
       * a crash and resume re-ran those steps -> the LAST block is the run's actual trajectory (default);
       * a run extended past its budget re-validated an earlier step with the same checkpoint -> the FIRST block
-        belongs to the run as defined, the later one to the (usually discarded) extension. v5 is this case: its
+        belongs to the run as defined, the later one to the (usually discarded) extension. In that case its
         s160 exists twice, .797 for the 160-step run and .867 for the extension, from the same weights.
     Set the policy per experiment with a file `EVAL_LOG_REPEAT` in the experiment directory containing `first`
     or `last`, or globally with the environment variable EVAL_LOG_REPEAT. Default: last."""

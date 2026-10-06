@@ -1,4 +1,4 @@
-"""Skill-tracking kernel: the benchmark-independent part of the v6.2 environment manager.
+"""Skill-tracking kernel: the benchmark-independent part of the environment manager.
 
 Extracted verbatim (2026-09-20) from AlfWorldEnvironmentManager in this file's sibling env_manager.py so that a second
 benchmark (AppWorld) runs the SAME implementation instead of a copy. The kernel mutates the manager object passed as
@@ -91,7 +91,7 @@ def kernel_reset(mgr, text_obs: List[str], gamefile=None):
     # force_no_skills (scaffold-free evaluation) records with prob 0.0.
     mgr._psi = None
     mgr._ps_turn = 0
-    # v3 rerank: reorder the retrieval shortlist by similarity + utility
+    # rerank: reorder the retrieval shortlist by similarity + utility
     # before the injection coin. Fresh
     # instance per batch so the change-rate counters are per-step.
     mgr._reranker = None
@@ -154,7 +154,7 @@ def kernel_reset(mgr, text_obs: List[str], gamefile=None):
                 except Exception:
                     pass
 
-    # v6-merged validation: stamp each record with its split and give the unseen half its own
+    # merged validation: stamp each record with its split and give the unseen half its own
     # ledger phase label (val_unseen_with_bank / val_unseen_scaffold_free), so ledgers stay
     # identical to the separate-pass layout.
     _splits = getattr(mgr, 'val_split_of_env', None)
@@ -181,7 +181,7 @@ def kernel_reset(mgr, text_obs: List[str], gamefile=None):
                 _req_k = _rr.pool_size if _rr is not None else top_k_task
                 _fam = family_cfg(mgr.config)
                 if _fam:
-                    # v5: fetch a deeper list, keep only skills of the episode's task
+                    # fetch a deeper list, keep only skills of the episode's task
                     # family, then cut back to the rerank pool size (list is similarity-sorted).
                     _req_k = max(_req_k, int(_fam['fetch_k']))
                 task_res = mgr.retrieval_memory.retrieve_task_skills_batch(mgr.tasks, top_k=_req_k)
@@ -376,7 +376,7 @@ def kernel_step(mgr, text_obs: List[str], dones, query_texts: Optional[List[str]
 
 
 def apply_step_threshold(mgr, step_res):
-    """v5: client-side similarity floor for the step pool (management.similarity_threshold_step).
+    """client-side similarity floor for the step pool (management.similarity_threshold_step).
     The service keeps returning its top-k; candidates below the floor are dropped and
     NOT topped up, so a turn may get fewer than top_k_step step skills."""
     try:

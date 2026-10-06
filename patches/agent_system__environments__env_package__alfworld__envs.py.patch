@@ -1,6 +1,6 @@
 --- upstream/agent_system/environments/env_package/alfworld/envs.py
 +++ ours/agent_system/environments/env_package/alfworld/envs.py
-@@ -61,6 +61,21 @@
+@@ -61,6 +61,21 @@ class AlfworldWorker:
      def __init__(self, config, seed, base_env):
          self.env = base_env.init_env(batch_size=1)  # Each worker holds only one sub-environment
          self.env.seed(seed)
@@ -22,7 +22,7 @@
      
      def step(self, action):
          """Execute a step in the environment"""
-@@ -101,9 +116,27 @@
+@@ -101,9 +116,27 @@ class AlfworldEnvs(gym.Env):
          # Create Ray remote actors instead of processes
          env_worker = ray.remote(**resources_per_worker)(AlfworldWorker)
          self.workers = []
@@ -34,7 +34,7 @@
              self.workers.append(worker)
 +            self.worker_seeds.append(worker_seed)
 +
-+        # v6-merged validation: extra worker blocks drawn from other evaluation splits, appended
++        # merged validation: extra worker blocks drawn from other evaluation splits, appended
 +        # after the main block (e.g. 128 valid_seen + 128 valid_unseen in ONE env set so both
 +        # splits are rolled out in a single validation pass). Each block has its own seed base.
 +        self.env_dataset = [eval_dataset if not is_train else 'train'] * self.num_processes
@@ -51,7 +51,7 @@
  
          self.prev_admissible_commands = [None for _ in range(self.num_processes)]
  
-@@ -194,6 +227,31 @@
+@@ -194,6 +227,31 @@ class AlfworldEnvs(gym.Env):
          """
          return self.prev_admissible_commands
  

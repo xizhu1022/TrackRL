@@ -1,6 +1,6 @@
 --- upstream/agent_system/environments/prompts/sokoban.py
 +++ ours/agent_system/environments/prompts/sokoban.py
-@@ -75,6 +75,62 @@
+@@ -75,6 +75,62 @@ You should first reason step-by-step about the current situation — observe the
  Once you've finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags.
  """
  
@@ -63,7 +63,7 @@
  SOKOBAN_VISUAL_TEMPLATE = """
  You are an expert agent operating in the Sokoban environment. Your goal is to push all the boxes onto the target spots. Once all boxes are on the targets, you win!
  
-@@ -95,4 +151,30 @@
+@@ -95,4 +151,30 @@ Your admissible actions are ["up", "down", "left", "right"].
  Now it's your turn to make a move (choose ONE action only for the current step).
  You should first reason step-by-step about the current situation — observe the positions of boxes and targets, plan a path to push a box toward a target, and avoid traps like corners or walls. This reasoning process MUST be enclosed within <think> </think> tags. 
  Once you've finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags.

@@ -22,7 +22,7 @@
  # -----------------------------------------------------------------------------
  # Ray remote worker actor -----------------------------------------------------
  # -----------------------------------------------------------------------------
-@@ -104,6 +115,7 @@
+@@ -104,6 +115,7 @@ class WebshopMultiProcessEnv(gym.Env):
  
          # Initialize Ray if not already initialized
          if not ray.is_initialized():
@@ -30,7 +30,7 @@
              ray.init()
  
          self.group_n = group_n
-@@ -212,26 +224,37 @@
+@@ -212,26 +224,37 @@ class WebshopMultiProcessEnv(gym.Env):
      # ------------------------------------------------------------------
  
      def close(self):

@@ -1,6 +1,6 @@
 --- upstream/agent_system/environments/prompts/appworld.py
 +++ ours/agent_system/environments/prompts/appworld.py
-@@ -148,8 +148,7 @@
+@@ -148,8 +148,7 @@ My name is: {supervisor_first_name} {supervisor_last_name}. My personal email is
  Your task is: {task_description}
  
  Now it's your turn to generate code to solve the task.
@@ -10,7 +10,7 @@
  """
  
  
-@@ -290,6 +289,5 @@
+@@ -290,6 +289,5 @@ Prior to this step, you have already taken {step_count} step(s). Below are the m
  {action_history}
  
  Now you are at step {current_step} and it's your turn to generate code for this step.

@@ -8,7 +8,7 @@
  import warnings
  from typing import Optional, Union
  
-@@ -150,13 +151,17 @@
+@@ -150,13 +151,17 @@ class FSDPCheckpointManager(BaseCheckpointManager):
          # record the previous global step
          self.previous_global_step = global_step
  
@@ -33,7 +33,7 @@
          torch.distributed.barrier()
  
          # every rank will save its own model and optim shard
-@@ -249,4 +254,19 @@
+@@ -249,4 +254,19 @@ class FSDPCheckpointManager(BaseCheckpointManager):
              # wait for rank0 to dump hf_model to local
              torch.distributed.barrier()
  

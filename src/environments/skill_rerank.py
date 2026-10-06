@@ -1,5 +1,5 @@
 """
-v3 rerank: score-informed reordering of the retrieval shortlist.
+Score-informed reordering of the retrieval shortlist.
 
 Position in the per-episode pipeline:
 retrieval returns the similarity top-`pool_size` (threshold already applied
@@ -8,7 +8,7 @@ skill's own two-arm utility -> the top `final_k` proceed to the per-skill
 injection coin. This is the first place measured scores feed back into
 skill exposure.
 
-Spec (agreed with Jerry 2026-09-14):
+Spec:
 - Both quantities are standardized WITHIN the shortlist before blending
   (raw similarity spans ~[0.70, 0.85] while utility spans ±0.1-0.3, so any
   raw-value weight below ~0.9 would de facto rank by utility alone).
@@ -127,7 +127,7 @@ class SkillReranker:
 
 
 class Eq6Reranker:
-    """v4 rerank: D2Skill paper Eq. 6 on the threshold-filtered shortlist.
+    """Alternative rerank: D2Skill paper Eq. 6 on the threshold-filtered shortlist.
 
     score(m) = alpha * sim_norm(m) + (1 - alpha) * (u_m + eta * sqrt(log(1 + N) / (1 + n_m)))
 

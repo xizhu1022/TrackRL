@@ -1,6 +1,6 @@
 --- upstream/agent_system/environments/prompts/webshop.py
 +++ ours/agent_system/environments/prompts/webshop.py
-@@ -33,12 +33,97 @@
+@@ -33,12 +33,97 @@ You are an expert autonomous agent operating in the WebShop e‑commerce environ
  Your task is to: {task_description}.
  Prior to this step, you have already taken {step_count} step(s). Below are the most recent {history_length} observations and the corresponding actions you took: {action_history}
  You are now at step {current_step} and your current observation is: {current_observation}.

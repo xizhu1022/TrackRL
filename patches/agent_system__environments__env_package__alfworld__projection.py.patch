@@ -1,6 +1,6 @@
 --- upstream/agent_system/environments/env_package/alfworld/projection.py
 +++ ours/agent_system/environments/env_package/alfworld/projection.py
-@@ -40,20 +40,22 @@
+@@ -40,20 +40,22 @@ def alfworld_projection(actions: List[str], action_pools: List[List[str]]):
                  actions[i] = actions[i][-30:]  # 0 is invalid action for Sokoban
                  continue
  

@@ -1,6 +1,6 @@
 --- upstream/verl/trainer/main_ppo.py
 +++ ours/verl/trainer/main_ppo.py
-@@ -149,10 +149,18 @@
+@@ -149,10 +149,18 @@ class TaskRunner:
          else:
              raise NotImplementedError
  

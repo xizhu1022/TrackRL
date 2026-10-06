@@ -1,4 +1,4 @@
-"""Demand-driven admission (v6.2 option C): the per-step admission cap protects the
+"""Demand-driven admission : the per-step admission cap protects the
 attribution budget (each step yields about tasks x top_k units of task-level evidence,
 shared by every admitted skill). When a task's retrieval slots are NOT filled, that
 budget is unused, so admitting a skill for such a task dilutes nobody's evidence:

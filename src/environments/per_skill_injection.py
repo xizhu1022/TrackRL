@@ -35,13 +35,13 @@ class PerSkillInjector:
                  task_none_per_group: int = 0):
         self.inject_prob = float(inject_prob)
         self.master_seed = int(master_seed)
-        # v4: every skill uses the global inject_prob (per-skill annealed
+        # every skill uses the global inject_prob (per-skill annealed
         # inject_prob fields on skill dicts are ignored).
         self.fixed_prob = bool(fixed_prob)
-        # v4: per GRPO group, this many randomly chosen episodes get no step
+        # per GRPO group, this many randomly chosen episodes get no step
         # skills at all (retrieval and recording still run). Train phase only.
         self.step_none_per_group = max(0, int(step_none_per_group))
-        # v5: per group, this many episodes get no task skills (step skills follow
+        # per group, this many episodes get no task skills (step skills follow
         # their coins). Chosen disjoint from the step-none episodes when possible.
         self.task_none_per_group = max(0, int(task_none_per_group))
         self.records: List[Dict[str, Any]] = []
@@ -63,7 +63,7 @@ class PerSkillInjector:
         self.records = []
         self._coins = [{} for _ in range(batch_size)]
         self._done = [False] * batch_size
-        # v3 rerank ledger compression: per (episode, pool) remember the last
+        # rerank ledger compression: per (episode, pool) remember the last
         # recorded shortlist signature; full item lists are written only when
         # the shortlist actually changed (offline replay needs each distinct
         # list once, not one copy per turn).
@@ -157,16 +157,16 @@ class PerSkillInjector:
                 rec["sim_sum"] = float(rec.get("sim_sum", 0.0)) + float(sim)
                 rec["sim_min"] = min(float(rec.get("sim_min", 1.0)), float(sim))
                 rec["sim_max"] = max(float(rec.get("sim_max", 0.0)), float(sim))
-            # v2: each skill may carry its own annealed injection probability
+            # each skill may carry its own annealed injection probability
             # (set by the lifecycle from its mastery); default = the global prob.
             p_skill = s.get("inject_prob")
             p_use = float(p_skill) if isinstance(p_skill, (int, float)) and not self.fixed_prob else self.inject_prob
             if self.inject_prob >= 0.999:  # validation manager: always inject
                 p_use = 1.0
             if pool == "step" and rec.get("step_none"):
-                p_use = 0.0  # v4 step-none episode: offered, never injected
+                p_use = 0.0  # step-none episode: offered, never injected
             if pool == "task" and rec.get("task_none"):
-                p_use = 0.0  # v5 task-none episode: offered, never injected
+                p_use = 0.0  # task-none episode: offered, never injected
             if key not in rec["inject_probs"]:
                 rec["inject_probs"][key] = p_use
             if key not in rec["skills_offered"]:
@@ -183,7 +183,7 @@ class PerSkillInjector:
         return injected
 
     def note_rerank(self, env_idx: int, pool: str, turn: int, meta: Optional[Dict[str, Any]]) -> None:
-        """Record one rerank decision into the episode ledger (v3).
+        """Record one rerank decision into the episode ledger.
 
         Always appends a compact entry {pool, turn, changed, sel}; the full
         per-candidate item list is included only when the shortlist differs

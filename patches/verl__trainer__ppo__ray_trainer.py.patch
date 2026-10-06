@@ -1,6 +1,6 @@
 --- upstream/verl/trainer/ppo/ray_trainer.py
 +++ ours/verl/trainer/ppo/ray_trainer.py
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,8 @@ This trainer supports model-agonistic model initialization with huggingface
  
  import json
  import os
@@ -9,7 +9,7 @@
  import uuid
  from collections import defaultdict
  from contextlib import contextmanager
-@@ -63,6 +65,7 @@
+@@ -63,6 +65,7 @@ from verl.workers.rollout.async_server import AsyncLLMServerManager
  from gigpo import core_gigpo
  
  from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
@@ -17,7 +17,7 @@
  
  WorkerType = Type[Worker]
  
-@@ -197,7 +200,27 @@
+@@ -197,7 +200,27 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController,
  
      return data, metrics
  
@@ -46,7 +46,7 @@
      reward_tensor = data.batch['token_level_scores']
      if 'step_rewards' in data.batch.keys():
          step_rewards = data.batch['step_rewards']
-@@ -211,14 +234,23 @@
+@@ -211,14 +234,23 @@ def apply_invalid_action_penalty(data: DataProto, invalid_action_penalty_coef=fl
          valid_response_length = data_item.batch['attention_mask'][prompt_length:].sum()
  
          action_valids = data_item.non_tensor_batch['is_action_valid'].astype(np.float32)
@@ -76,7 +76,7 @@
      valid_action_ratio = np.mean(data.non_tensor_batch['is_action_valid'].astype(np.float32)).item()
      metrics = {'episode/valid_action_ratio': valid_action_ratio}
      return data, metrics
-@@ -383,6 +415,25 @@
+@@ -383,6 +415,25 @@ def _timer(name: str, timing_raw: Dict[str, float]):
      timing_raw[name] += timer.last
  
  
@@ -102,7 +102,7 @@
  class RayPPOTrainer:
      """
      Note that this trainer runs on the driver process on a single CPU/GPU node.
-@@ -686,18 +737,37 @@
+@@ -686,18 +737,37 @@ class RayPPOTrainer:
          # Log to each configured logger
          self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
  
@@ -141,7 +141,7 @@
          for test_data in self.val_dataloader:
              test_batch = DataProto.from_single_dict(test_data)
  
-@@ -708,11 +778,10 @@
+@@ -708,11 +778,10 @@ class RayPPOTrainer:
              if self.config.reward_model.enable and test_batch[0].non_tensor_batch["reward_model"]["style"] == "model":
                  return {}
  
@@ -154,7 +154,7 @@
  
              batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
              non_tensor_batch_keys_to_pop = ["raw_prompt_ids", "data_source"]
-@@ -753,20 +822,133 @@
+@@ -753,20 +822,133 @@ class RayPPOTrainer:
                                                      is_train=False,
                                                      )
              print('validation generation end')
@@ -292,7 +292,7 @@
  
              reward_tensor_lst.append(reward_tensor)
              data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
-@@ -783,6 +965,13 @@
+@@ -783,6 +965,13 @@ class RayPPOTrainer:
                          assert test_batch.non_tensor_batch[k][0] == test_batch.non_tensor_batch[k][i], f'not all success_rate are the same, 0: {test_batch.non_tensor_batch[k][0]}, {i}: {test_batch.non_tensor_batch[k][i]}'
  
          self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
@@ -306,7 +306,7 @@
  
          reward_tensor = torch.cat(reward_tensor_lst, dim=0).sum(-1).cpu()  # (batch_size,)
          data_sources = np.concatenate(data_source_lst, axis=0)
-@@ -822,9 +1011,1979 @@
+@@ -822,9 +1011,1893 @@ class RayPPOTrainer:
  
          for k, v in success_rate.items():
              metric_dict[f'val/{k}'] = v
@@ -339,7 +339,7 @@
 +            self._run_skill_eviction_after_validation()
 +
 +        return metric_dict
-+
+ 
 +    @staticmethod
 +    def _val_episode_turn_stats(batch, envs):
 +        """Per-episode (task_family, success, n_turns) from a validation rollout batch.
@@ -397,7 +397,7 @@
 +
 +    @classmethod
 +    def _split_val_metrics(cls, metric_dict, stats, n_seen, prefix_seen="val/", prefix_unseen="val_unseen/"):
-+        """v6-merged validation: the env set holds n_seen seen episodes followed by the unseen ones.
++        """merged validation: the env set holds n_seen seen episodes followed by the unseen ones.
 +        Recompute success_rate, <type>_success_rate (env key names) and episode_turns/* per split
 +        from the per-episode stats (family, success, turns, index); the env's native whole-batch
 +        keys are kept under val_all/ so nothing is lost."""
@@ -442,7 +442,7 @@
 +                self._write_eval_log(metric_dict)
 +            except Exception as e:
 +                print(f"[EvalLog][ERROR] step {self.global_steps}: {e}")
-+        return metric_dict
+         return metric_dict
  
 +    def _write_eval_log(self, metric_dict) -> None:
 +        from agent_system.memory.eval_log import write_step_rows
@@ -475,13 +475,13 @@
 +            val_scaffold_free/         seen split, NO retrieval and NO injected skills (internalization)
 +            val_unseen/                unseen split, bank injected
 +            val_unseen_scaffold_free/  unseen split, no skills
-+        Switches (all default to the v5 behaviour = first pass only):
++        Switches (all default to first pass only):
 +            management.scaffold_free_val_every_n  N>0: scaffold-free pass every N-th validation
 +            env.alfworld.val_unseen               true: unseen passes (env built in make_envs)
 +            management.val_unseen_every_n         unseen passes every N-th validation (default 1)
 +            management.val_pair_passes            true: extra passes replay the games of the
 +                                                  first pass (rewind_to), then the list-advancing
-+                                                  protocol is restored; false: v5 behaviour (extra
++                                                  protocol is restored; false: first-pass-only behaviour (extra
 +                                                  passes consume the next games).
 +        Only the first pass may update the bank / trigger eviction; the others never do."""
 +        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
@@ -489,7 +489,7 @@
 +        every_n = int(mgr.get("scaffold_free_val_every_n", 0) or 0)
 +        unseen_every = int(mgr.get("val_unseen_every_n", 1) or 1)
 +        pair = bool(mgr.get("val_pair_passes", False))
-+        # scaffold-free passes apply to every arm that has a skill bank (per-skill v4+
++        # scaffold-free passes apply to every arm that has a skill bank (per-skill
 +        # and the group-A/B D2Skill baseline alike); control arms without a bank skip them.
 +        per_skill = bool(self.config.env.get("use_skills_only_memory", False))
 +        venv = getattr(self, "val_envs", None)
@@ -538,7 +538,7 @@
 +                self.val_envs = saved
 +            return {kk.replace("val/", prefix, 1): v for kk, v in m.items() if kk.startswith("val/")}
 +
-+        # ---- v6-merged validation: one env set = seen half + unseen half; two passes total ----
++        # ---- merged validation: one env set = seen half + unseen half; two passes total ----
 +        if getattr(venv, "val_split_of_env", None):
 +            n_seen = int(getattr(venv, "n_seen", len(venv.val_split_of_env) // 2))
 +            venv.ledger_global_step = self.global_steps
@@ -599,8 +599,8 @@
 +                    metric_dict.update(_pass(uenv, "val_unseen_scaffold_free", True, "val_unseen_scaffold_free/", k if pair else None))
 +                if pair and _inner(uenv) is not None and hasattr(_inner(uenv), "rewind_to"):
 +                    _inner(uenv).rewind_to(k + 1)
-         return metric_dict
- 
++        return metric_dict
++
 +    def _run_skill_eviction_after_validation(self) -> None:
 +        """
 +        Run skill-pool eviction after each validation pass (aligned with test_freq)
@@ -1190,20 +1190,9 @@
 +        mgr = som_cfg.get("management", {}) or {}
 +        return str(mgr.get("injection_mode", "group_ab"))
 +
-+    def _lifecycle_v2_cfg(self) -> dict:
-+        """v2 lifecycle config block; {} when disabled. Keys: bank_cap, stall_limit
-+        plus any run_lifecycle_v2 kwarg overrides under management.lifecycle_params."""
-+        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
-+        mgr = som_cfg.get("management", {}) or {}
-+        if not mgr.get("lifecycle_v2_enabled", False):
-+            return {}
-+        params = dict(mgr.get("lifecycle_params", {}) or {})
-+        params["bank_cap"] = int(mgr.get("bank_cap", 32))
-+        params["stall_limit"] = int(mgr.get("stall_limit", 5))
-+        return params
 +
 +    def _lifecycle_v4_cfg(self) -> dict:
-+        """v4 lifecycle config block; {} when disabled."""
++        """Lifecycle config block; {} when disabled."""
 +        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
 +        mgr = som_cfg.get("management", {}) or {}
 +        if not mgr.get("lifecycle_v4_enabled", False):
@@ -1218,7 +1207,7 @@
 +        }
 +
 +    def _lifecycle_v5_cfg(self) -> dict:
-+        """v5 lifecycle config block; {} when disabled.
++        """Lifecycle config block; {} when disabled.
 +        When enabled it takes precedence over lifecycle_v4 for exits and eviction."""
 +        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
 +        mgr = som_cfg.get("management", {}) or {}
@@ -1234,8 +1223,8 @@
 +        }
 +
 +    def _lifecycle_v6_cfg(self) -> dict:
-+        """v6 lifecycle config block; {} when disabled.
-+        When enabled it takes precedence over v5/v4 for exits, eviction and admission caps."""
++        """Lifecycle config block; {} when disabled.
++        """
 +        som_cfg = self.config.env.get("skills_only_memory", {}) or {}
 +        mgr = som_cfg.get("management", {}) or {}
 +        if not mgr.get("lifecycle_v6_enabled", False):
@@ -1250,10 +1239,10 @@
 +            "max_task_admit": int(mgr.get("max_task_admissions_per_step", 2)),
 +            "max_step_admit": int(mgr.get("max_step_admissions_per_step", 5)),
 +            "dedup_deleted_scope": str(mgr.get("dedup_deleted_scope", "harmful")),
-+            # v6.2: the task cap does not apply to candidates whose family has fewer than this
-+            # many active task skills (0 = off, plain v6 cap)
++            # the task cap does not apply to candidates whose family has fewer than this
++            # many active task skills (0 = off, plain cap)
 +            "task_cap_family_min": int(mgr.get("task_admit_cap_family_min", 0) or 0),
-+            # v6.2 option C: a task candidate bypasses the cap when its source task was offered
++            # option C: a task candidate bypasses the cap when its source task was offered
 +            # fewer than top_k_task task skills this step (unmet retrieval demand)
 +            "task_demand_exempt": bool(mgr.get("task_admit_demand_exempt", False)),
 +            # exempt when the source task was offered fewer than N task skills; 0 = top_k_task
@@ -1278,7 +1267,7 @@
 +
 +    def _mirror_bank_to_val(self, retrieval_memory) -> None:
 +        """Make the validation envs' bank an exact copy of the training bank
-+        (v2: deletions/deactivations must reach validation too, not only adds)."""
++        (deletions/deactivations must reach validation too, not only adds)."""
 +        if not (hasattr(self, "val_envs") and getattr(self.val_envs, "retrieval_memory", None)):
 +            return
 +        vrm = self.val_envs.retrieval_memory
@@ -1464,18 +1453,7 @@
 +            if lc6 and rm is not None and hasattr(rm, "run_lifecycle_v6"):
 +                ev = rm.run_lifecycle_v6(int(self.global_steps), e_min=lc6["e_min"], del_se_mult=lc6["del_se_mult"],
 +                                         deact_floor_min=lc6["deact_floor_min"], deact_max_utility=lc6["deact_max_utility"])
-+                print(f"[LifecycleV6] step {self.global_steps}: protected={ev['protected']} deactivated={ev['deactivated']} deleted={ev['deleted']}")
-+                self._append_lifecycle_events("lifecycle", ev)
-+                lc5 = {}; lc4 = {}  # v6 replaces v5/v4 exits
-+            if lc5 and rm is not None and hasattr(rm, "run_lifecycle_v5"):
-+                ev = rm.run_lifecycle_v5(int(self.global_steps), e_min=lc5["e_min"], del_se_mult=lc5["del_se_mult"],
-+                                         deact_thresh=lc5["deact_thresh"], deact_max_utility=lc5["deact_max_utility"])
-+                print(f"[LifecycleV5] step {self.global_steps}: protected={ev['protected']} deactivated={ev['deactivated']} deleted={ev['deleted']}")
-+                self._append_lifecycle_events("lifecycle", ev)
-+                lc4 = {}  # v5 replaces v4 exits
-+            if lc4 and rm is not None and hasattr(rm, "run_lifecycle_v4"):
-+                ev = rm.run_lifecycle_v4(int(self.global_steps), **lc4["params"])
-+                print(f"[LifecycleV4] step {self.global_steps}: deactivated={ev['deactivated']} deleted={ev['deleted']}")
++                print(f"[Lifecycle] step {self.global_steps}: protected={ev['protected']} deactivated={ev['deactivated']} deleted={ev['deleted']}")
 +                self._append_lifecycle_events("lifecycle", ev)
 +                self._mirror_bank_to_val(rm)
 +                self._sync_skills_to_retrieval_server(rm)
@@ -1483,35 +1461,7 @@
 +                    save_dir = self.config.trainer.get("default_local_dir", "./outputs")
 +                    rm.save_skills(os.path.join(save_dir, f"updated_skills_train_step{self.global_steps}.json"))
 +                except Exception as e:
-+                    print(f"[LifecycleV4] snapshot save failed: {e}")
-+            elif (lc5 or lc6) and rm is not None:
-+                self._mirror_bank_to_val(rm)
-+                self._sync_skills_to_retrieval_server(rm)
-+                try:
-+                    save_dir = self.config.trainer.get("default_local_dir", "./outputs")
-+                    rm.save_skills(os.path.join(save_dir, f"updated_skills_train_step{self.global_steps}.json"))
-+                except Exception as e:
-+                    print(f"[LifecycleV5] snapshot save failed: {e}")
-+            lc = self._lifecycle_v2_cfg()
-+            if lc and rm is not None and hasattr(rm, "run_lifecycle_v2"):
-+                ev = rm.run_lifecycle_v2(int(self.global_steps), **lc)
-+                print(f"[LifecycleV2] step {self.global_steps}: annealed={ev['annealed']} "
-+                      f"gated={ev['gated']} deactivated={ev['deactivated']} "
-+                      f"deleted={ev['deleted']} stall={rm.skills.get('_admission_stall')}")
-+                self._append_lifecycle_events("lifecycle", ev)
-+                # The annealed per-skill inject_prob is read from the skill
-+                # dicts the retrieval server returns, so every lifecycle pass
-+                # must reach the server (and validation, and the on-disk
-+                # snapshot for restart recovery) — not only adds/removals.
-+                self._mirror_bank_to_val(rm)
-+                self._sync_skills_to_retrieval_server(rm)
-+                try:
-+                    save_dir = self.config.trainer.get("default_local_dir", "./outputs")
-+                    rm.save_skills(os.path.join(save_dir, f"updated_skills_train_step{self.global_steps}.json"))
-+                except Exception as e:
-+                    print(f"[LifecycleV2] snapshot save failed: {e}")
-+        rr = getattr(envs, "_reranker", None)
-+        if rr is not None and getattr(rr, "n_lists", 0):
++                    print(f"[Lifecycle] snapshot save failed: {e}")
 +            print(f"[Rerank] step {self.global_steps} {phase}: reorder changed the top set in "
 +                  f"{rr.n_changed}/{rr.n_lists} shortlists (alpha={rr.alpha})")
 +            self._append_lifecycle_events(f"rerank_{phase}", {"lists": rr.n_lists, "changed": rr.n_changed})
@@ -1984,7 +1934,7 @@
 +        max_traj = self.config.env.get('skills_only_memory', {}).get('max_trajectories_for_skill_update', 10)
 +        _mgr_sel = (self.config.env.get("skills_only_memory") or {}).get("management") or {}
 +        if str(_mgr_sel.get("reflection_select", "")) == "v4":
-+            # v4: groups with 0 < success rate
++            # groups with 0 < success rate
 +            # first (ascending), then all-failed groups in random order; at most
 +            # max_traj groups.
 +            partial = sorted([t for t in failed if t.get('group_success_rate', 0.0) > 0],
@@ -1992,10 +1942,10 @@
 +            zero = [t for t in failed if not t.get('group_success_rate', 0.0) > 0]
 +            random.shuffle(zero)
 +            ordered = partial + zero
-+            print(f"[CollectFailedTraj] v4 selection: {len(partial)} partial-success + {len(zero)} all-failed "
++            print(f"[CollectFailedTraj] selection: {len(partial)} partial-success + {len(zero)} all-failed "
 +                  f"groups eligible, keeping {min(len(ordered), max_traj)}")
 +            return ordered[:max_traj]
-+        # v2 admission throttling: when the cap bites, keep the most severely
++        # admission throttling: when the cap bites, keep the most severely
 +        # failed groups (lowest group success rate) instead of positional order.
 +        # Stable sort: items without group_success_rate (validation / legacy
 +        # format) sort last and keep their relative order.
@@ -2159,11 +2109,10 @@
 +        lc4 = self._lifecycle_v4_cfg()
 +        lc5 = self._lifecycle_v5_cfg()
 +        lc6 = self._lifecycle_v6_cfg()
-+        lc = self._lifecycle_v2_cfg()
 +        if lc6 and not lc5:
 +            lc5 = {"family_mode": lc6["family_mode"], "bank_cap": lc6["bank_cap"], "e_min": lc6["e_min"], "del_se_mult": lc6["del_se_mult"]}
 +        if lc5 and lc5.get("family_mode", "none") != "none":
-+            # v5: tag every candidate with the family of its origin task (from the
++            # tag every candidate with the family of its origin task (from the
 +            # task part of its retrieval key), so task-level retrieval can filter by family.
 +            from agent_system.environments.task_family import family_of_skill as _fos
 +            for _sk in list(new_skills or []) + list(task_skills or []):
@@ -2212,16 +2161,6 @@
 +                    print(f"[EvictV6] {e}")
 +                if any(_overcap.values()):
 +                    print(f"[EvictV6] step {_cs}: over capacity (no eligible skill with u<=0): {_overcap}")
-+            elif lc5 and hasattr(retrieval_memory, 'evict_v5'):
-+                evicted = retrieval_memory.evict_v5(_cs, cap=lc5['bank_cap'], e_min=lc5['e_min'], se_mult=lc5['del_se_mult'])
-+                for e in evicted:
-+                    print(f"[EvictV5] {e}")
-+            else:
-+                evicted = retrieval_memory.evict_eq7(
-+                    _cs, cap=lc4['bank_cap'], eta=lc4['evict_eta'],
-+                    protect_steps=lc4['evict_protect_steps'])
-+                for e in evicted:
-+                    print(f"[Eq7Eviction] {e}")
 +            print(f"[SkillAdmission] step {_cs}: candidates={n_cand} dedup_skipped={n_dup} cap_dropped={n_capdrop} "
 +                  f"dedup_rate={(n_dup / n_cand) if n_cand else 0.0:.3f} evicted={len(evicted)} "
 +                  f"pools={retrieval_memory.get_skill_count()}")
@@ -2232,31 +2171,6 @@
 +                    "evicted": evicted, "overcap": _overcap, "pools": retrieval_memory.get_skill_count()})
 +            if not (new_skills or task_skills):
 +                print("[SkillUpdate-Train] No new skills generated")
-+            self._mirror_bank_to_val(retrieval_memory)
-+        elif lc and hasattr(retrieval_memory, 'add_skills_v2'):
-+            # v2 admission throttling: at most 1 skill admitted per pool per
-+            # step (candidates already come from the most severely failed
-+            # group, see _collect_failed_trajectories); bank_cap respected,
-+            # capacity-stall fallback evicts min retrieval_count.
-+            bank_cap = int(lc.get('bank_cap', 32))
-+            stall_limit = int(lc.get('stall_limit', 5))
-+            adm_events = []
-+            if new_skills and mode in ('step_only', 'task_step'):
-+                adm_events += retrieval_memory.add_skills_v2(
-+                    new_skills, category='step', created_at_step=_cs,
-+                    bank_cap=bank_cap, stall_limit=stall_limit, max_admit=1)
-+            if task_skills and mode in ('task_only', 'task_step'):
-+                adm_events += retrieval_memory.add_skills_v2(
-+                    task_skills, category='task', created_at_step=_cs,
-+                    bank_cap=bank_cap, stall_limit=stall_limit, max_admit=1)
-+            for e in adm_events:
-+                print(f"[SkillAdmission] {e}")
-+            if adm_events:
-+                self._append_lifecycle_events("admission", adm_events)
-+            if not (new_skills or task_skills):
-+                print("[SkillUpdate-Train] No new skills generated")
-+            # keep validation bank identical to the training bank (adds AND
-+            # any stall eviction that happened inside the admission lane)
 +            self._mirror_bank_to_val(retrieval_memory)
 +        else:
 +            _lc_before = self._bank_ids(retrieval_memory) if self._lifecycle_logging_on() else {}
@@ -2286,7 +2200,7 @@
      def init_workers(self):
          """Initialize distributed training workers using Ray backend.
  
-@@ -941,7 +3100,11 @@
+@@ -941,7 +3014,11 @@ class RayPPOTrainer:
              f.write(str(self.global_steps))
  
      def _load_checkpoint(self):
@@ -2298,7 +2212,7 @@
              return 0
  
          # load from hdfs
-@@ -957,7 +3120,9 @@
+@@ -957,7 +3034,9 @@ class RayPPOTrainer:
          # find global_step_folder
          if self.config.trainer.resume_mode == "auto":
              if global_step_folder is None:
@@ -2309,7 +2223,7 @@
                  return 0
          else:
              if self.config.trainer.resume_mode == "resume_path":
-@@ -967,7 +3132,8 @@
+@@ -967,7 +3046,8 @@ class RayPPOTrainer:
                  if not os.path.isabs(global_step_folder):
                      working_dir = os.getcwd()
                      global_step_folder = os.path.join(working_dir, global_step_folder)
@@ -2319,7 +2233,7 @@
          # set global step
          self.global_steps = int(global_step_folder.split("global_step_")[-1])
  
-@@ -991,6 +3157,47 @@
+@@ -991,6 +3071,47 @@ class RayPPOTrainer:
          else:
              print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
  
@@ -2367,7 +2281,7 @@
      def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen"):
          """Reorder the data on single controller such that each dp rank gets similar total tokens"""
          attention_mask = batch.batch["attention_mask"]
-@@ -1027,10 +3234,15 @@
+@@ -1027,10 +3148,15 @@ class RayPPOTrainer:
          # load checkpoint before doing anything
          self._load_checkpoint()
  
@@ -2384,7 +2298,7 @@
              assert val_metrics, f"{val_metrics=}"
              pprint(f"Initial validation metrics: {val_metrics}")
              logger.log(data=val_metrics, step=self.global_steps)
-@@ -1079,12 +3291,51 @@
+@@ -1079,12 +3205,51 @@ class RayPPOTrainer:
                          #     self.async_rollout_manager.sleep()
  
                          ################ agent-environment loop ###############
@@ -2436,7 +2350,7 @@
                      if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                          with _timer("gen_max", timing_raw):
                              gen_baseline_batch = deepcopy(gen_batch)
-@@ -1108,6 +3359,35 @@
+@@ -1108,6 +3273,35 @@ class RayPPOTrainer:
                      del batch
                      batch = gen_batch_output
  
@@ -2472,7 +2386,7 @@
                      if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:
                          step_rewards_tensor = core_gigpo.compute_step_discounted_returns(
                              batch=batch,
-@@ -1196,15 +3476,21 @@
+@@ -1196,15 +3390,21 @@ class RayPPOTrainer:
                              reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                          batch.batch["token_level_scores"] = reward_tensor
  
@@ -2497,7 +2411,7 @@
                              metrics.update(invalid_metrics)
  
                          # compute rewards. apply_kl_penalty if available
-@@ -1256,7 +3542,8 @@
+@@ -1256,7 +3456,8 @@ class RayPPOTrainer:
                      if rollout_data_dir:
                          with _timer("dump_rollout_generations", timing_raw):
                              print(batch.batch.keys())
@@ -2507,7 +2421,7 @@
                              outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
                              scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
                              self._dump_generations(
-@@ -1270,7 +3557,7 @@
+@@ -1270,7 +3471,7 @@ class RayPPOTrainer:
                      # validate
                      if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and (is_last_step or self.global_steps % self.config.trainer.test_freq == 0):
                          with _timer("testing", timing_raw):

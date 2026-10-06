@@ -1,6 +1,6 @@
 --- upstream/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
 +++ ours/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
-@@ -38,6 +38,13 @@
+@@ -38,6 +38,13 @@ import torch.distributed
  from omegaconf import DictConfig, OmegaConf, ListConfig
  from tensordict import TensorDict
  from vllm import LLM, SamplingParams
@@ -14,7 +14,7 @@
  from vllm.distributed import parallel_state as vllm_ps
  
  from verl import DataProto
-@@ -184,7 +191,13 @@
+@@ -184,7 +191,13 @@ class vLLMRollout(BaseRollout):
  
          self.inference_engine = LLM(
              model=model_path,
@@ -29,7 +29,7 @@
              tensor_parallel_size=tensor_parallel_size,
              distributed_executor_backend="external_launcher",
              dtype=config.dtype,
-@@ -206,8 +219,12 @@
+@@ -206,8 +219,12 @@ class vLLMRollout(BaseRollout):
              **engine_kwargs,
          )
  
@@ -44,7 +44,7 @@
  
          kwargs = dict(
              n=1,
-@@ -223,6 +240,11 @@
+@@ -223,6 +240,11 @@ class vLLMRollout(BaseRollout):
              if hasattr(SamplingParams(), str(k)):
                  kwargs[k] = config.get(k)
  

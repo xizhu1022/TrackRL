@@ -1,6 +1,6 @@
 --- upstream/agent_system/environments/prompts/alfworld.py
 +++ ours/agent_system/environments/prompts/alfworld.py
-@@ -31,6 +31,97 @@
+@@ -31,6 +31,97 @@ You are now at step {current_step} and your current observation is: {current_obs
  Your admissible actions of the current situation are: [{admissible_actions}].
  
  Now it's your turn to take an action.

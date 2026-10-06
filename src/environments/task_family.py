@@ -3,7 +3,7 @@ skill retrieval.
 
 The framework only needs a function text -> family label (or None). Each
 benchmark supplies its own; ALFWorld's six task types are recoverable from the
-task sentence alone (checked against the gamefile type on 6400 v2 episodes:
+task sentence alone (checked against the gamefile type on 6400 episodes:
 100% agreement), so no extra metadata has to travel through reflection.
 """
 import re

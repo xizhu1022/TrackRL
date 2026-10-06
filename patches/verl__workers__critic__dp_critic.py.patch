@@ -1,6 +1,6 @@
 --- upstream/verl/workers/critic/dp_critic.py
 +++ ours/verl/workers/critic/dp_critic.py
-@@ -78,8 +78,9 @@
+@@ -78,8 +78,9 @@ class DataParallelPPOCritic(BasePPOCritic):
  
                  # unpad the position_ids to align the rotary
                  if position_ids.dim() == 3:
